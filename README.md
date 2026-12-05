@@ -3,9 +3,16 @@
 会员经理的「高相关度政策当日提醒」后端实现：情报条目审批通过后，按负责会员经理（manager_id）生成站内提醒，
 同一经理同一天的提醒合并为一条汇总，18:00 之后审批的提醒顺延到次日 09:00 发出。
 
-日期语义是两条独立时间线：**审批日**（`intel_alerts.entry_date`、`intel_alert_items.approved_date`）记录这批条目
-是哪天审批的，**投递日**（`intel_alerts.digest_date`）只表示汇总发到会员经理工作台的那一天。18:00 之后审批时
-两者相差一天（12-05 审批 → 12-06 09:00 投递），审批日不会丢失，也不存在日期错位。
+日期语义是两条独立时间线，合并与去重的键是**审批日**而不是投递日：
+
+- **审批日 `intel_alerts.entry_date`**（明细为 `intel_alert_items.approved_date`）：这批条目哪天审批的，
+  **唯一键 `(org_id, manager_id, entry_date)` 用它**，因此 12-05 19:30 审批的提醒与 12-06 08:00 审批的提醒
+  一定是两条汇总，不会合并，19:30 那条也就不会被次日早上的新条目提前发走。
+- **投递日 `intel_alerts.digest_date`** 与 **投递时刻 `scheduled_at`**：只表示这条汇总什么时候发到工作台。
+  18:00 之后审批时审批日与投递日相差一天（12-05 审批 → 12-06 09:00 投递），审批日完整保留。
+
+同一审批日内多次审批仍合并成一条汇总；若其中有一条在 18:00 之后审批，这条汇总的 `digest_date`/`scheduled_at`
+顺延到次日 09:00（取较晚的计划），已经发过的、属于同一审批日的汇总会在同一天内立即补发新条目（见 6、7 节）。
 
 本仓库是独立可运行工程，不依赖其它工单的线上服务：账号、条目、匹配数据由本仓库的表承载，
 站内通知走接口桩（见第 8 节对接点）。
@@ -17,8 +24,8 @@
 | 提醒生成与汇总代码 | `app/services/alerting.py` |
 | 站内通知接口桩 | `app/services/notify.py`（`StubInAppNotifier`，另有 `HttpInAppNotifier` 生产适配器） |
 | 查询接口（会员经理只看本人） | `app/api/intel.py` → `GET /api/intel/alerts?status=` |
-| 单元测试（含时间模拟） | `tests/`（30 个用例，8 个文件） |
-| 数据迁移 | `alembic/versions/0001_init.py`、`alembic/versions/0002_entry_date.py` |
+| 单元测试（含时间模拟） | `tests/`（32 个用例，9 个文件） |
+| 数据迁移 | `alembic/versions/0001_init.py`、`0002_entry_date.py`、`0003_entry_key.py` |
 | 运行说明与逐条验收复现 | 本 README |
 | 真实运行证据 | `docs/checks/`（测试、验收自检、接口冒烟、迁移与回滚日志） |
 
@@ -50,16 +57,17 @@ app/
     base.py              统一字段（id/org_id/site_id/created_at/created_by/updated_at/deleted_at）
     intel.py             staff / intel_items / intel_matches / intel_alerts / intel_alert_items / notification_outbox
   services/
-    alerting.py          提醒生成、汇总渲染、审批日记录、紧急标记、投递、已读、已发后追加补发
+    alerting.py          提醒生成（按审批日合并）、汇总渲染、紧急标记、投递、已读、已发后同日追加补发
     notify.py            站内通知接口桩与生产适配器（强制 HTTPS）
 alembic/versions/0001_init.py          初始表结构迁移
 alembic/versions/0002_entry_date.py    审批日字段迁移（entry_date / approved_date）
+alembic/versions/0003_entry_key.py     唯一键从投递日切到审批日（org_id, manager_id, entry_date）
 scripts/
-  acceptance_check.py    逐条执行 5 条验收判据并输出机器可读结果
-  api_smoke.py           走一遍真实 HTTP 路径的接口冒烟（含已读后追加补发）
+  acceptance_check.py    逐条执行 6 条验收判据并输出机器可读结果
+  api_smoke.py           走一遍真实 HTTP 路径的接口冒烟（含已读后补发、跨审批日拆分）
   dispatch_tick.py       调度器入口（每分钟一次，幂等）
   seed_demo.py           生成虚构演示数据
-tests/                   30 个用例（AC1/AC1b/AC2/AC3/AC4 + 汇总规则 + 两条安全专测）
+tests/                   32 个用例（AC1/AC1b/AC2/AC3/AC3b/AC4 + 汇总规则 + 两条安全专测）
 docs/checks/             真实运行日志
 ```
 
@@ -76,7 +84,8 @@ python -m alembic upgrade head
 uvicorn app.main:app --port 8080
 ```
 
-预期输出：Alembic 依次打印 `Running upgrade  -> 0001_init` 与 `Running upgrade 0001_init -> 0002_entry_date`；
+预期输出：Alembic 依次打印 `Running upgrade  -> 0001_init`、`Running upgrade 0001_init -> 0002_entry_date`、
+`Running upgrade 0002_entry_date -> 0003_entry_key`；
 uvicorn 打印 `Application startup complete.`；`GET /healthz` 返回 `{"status":"ok","timezone":"Asia/Shanghai"}`。
 
 生成虚构演示数据（仅虚构企业与个人信息）：
@@ -157,28 +166,29 @@ python scripts/seed_demo.py
 | 规则 | 实现 |
 | --- | --- |
 | 审批通过时对 `score >= 85` 且匹配状态为 `suggested`/`confirmed` 的匹配生成提醒 | `app/services/alerting.py` 的 `generate_alerts_for_item`，阈值取 `INTEL_HIGH_RELEVANCE_SCORE` |
-| 同一经理同一天多条提醒合并为一条汇总（含标题、企业、截止日期、原文链接） | `get_or_create_alert` 按 `(org_id, manager_id, digest_date)` 唯一；`render_digest` 渲染正文 |
-| 审批日必须保留（digest_date 只是投递日） | 建汇总时 `entry_date = local_date_of(item.approved_at)`；合并多批时取**最早**的审批日（`min`），并在正文首行展示 |
+| 同一经理同一天多条提醒合并为一条汇总（含标题、企业、截止日期、原文链接） | `get_or_create_alert` 按 `(org_id, manager_id, entry_date)` 取或建（唯一键同名）；`render_digest` 渲染正文 |
+| 审批日是合并与去重的键，投递日只决定何时发出 | 建汇总时 `entry_date = local_date_of(item.approved_at)`；同一审批日再审批只并入同一条；`digest_date`/`scheduled_at` 取**较晚**的计划（18:00 后那批不被更早的立即投递覆盖） |
+| 不同审批日的提醒绝不合并 | 唯一键含 `entry_date`：12-05 19:30 的汇总（计划 12-06 09:00）与 12-06 08:00 的汇总互不影响，后者立即发出，前者仍在 09:00 发出 |
 | 每条明细可追溯到自己的审批日 | `IntelAlertItem.approved_date = local_date_of(item.approved_at)`，非空 + 索引 |
 | 截止日期在 3 天内标记【紧急】 | `is_urgent`：`(deadline - digest_date).days <= INTEL_URGENT_DAYS`，正文前置【紧急】并计入 `urgent_count` |
 | 同一条目对同一经理只提醒一次 | `intel_alert_items` 唯一键 `(org_id, manager_id, intel_item_id)`，服务层先查再插 |
 | 只发给员工，不发会员 | `Staff.account_type` 判定 + `Notifier._guard`，会员账号直接抛 `NonEmployeeRecipient` |
 | 工作台查看后置为已读 | `mark_alert_read`，仅本人、仅已发送可置已读（未发送返回 409） |
 | 18:00 之后审批次日 09:00 发出 | `plan_schedule`：本地小时 `>= 18` → 次日 `INTEL_DIGEST_HOUR` 整点；否则立即进入待发 |
-| 当天汇总已发出后又来新条目 | `_reopen_if_delivered`：重渲染正文、重算 `item_count`/`urgent_count`、`revision + 1`、`status=pending`、`scheduled_at=now()`，下一轮 dispatch 立即补发同一条提醒 |
+| 当天汇总已发出后又来新条目（同一审批日） | `_reopen_if_delivered`：重渲染正文、重算 `item_count`/`urgent_count`、`revision + 1`、`status=pending`、`scheduled_at=now()`，下一轮 dispatch 立即补发同一条提醒；跨审批日不会走这条分支 |
 
 补充行为（已发出的汇总追加新条目）：同一 `alert_id` 被再次投递，`notification_outbox` 会多一条记录，
 两条记录指向同一条提醒；会员经理工作台看到的始终是当天最新的合并结果，`revision` 记录投递轮次。
 
 ## 7. 验收逐条复现
 
-先跑全量测试（预期 30 passed，退出码 0）：
+先跑全量测试（预期 32 passed，退出码 0）：
 
 ```bash
 python -m pytest -q
 ```
 
-实测：`30 passed`，退出码 0，日志 `docs/checks/pytest.log`、用例清单 `docs/checks/pytest-verbose.log`。
+实测：`32 passed`，退出码 0，日志 `docs/checks/pytest.log`、用例清单 `docs/checks/pytest-verbose.log`。
 
 再跑验收自检脚本（逐条判据，输出期望值与实测值）：
 
@@ -189,12 +199,13 @@ python scripts/acceptance_check.py
 实测输出（原样，见 `docs/checks/ac-checks.log`）：
 
 ```text
-AC1 | 同一经理当天 3 条高相关条目只生成 1 条汇总提醒 | 提醒条数=1; 汇总条目数=3; 站内通知次数=1 | 提醒条数=1; 汇总条目数=3; 站内通知次数=1 | PASS
+AC1 | 同一经理当天 3 条高相关条目只生成 1 条汇总提醒 | 提醒条数=1; 汇总条目数=3; 站内通知次数=1 | 同上 | PASS
 AC1b | 当天汇总已发出后追加条目仍需再次投递同一提醒 | 提醒条数=1; 追加后状态=pending; 版本=2; 汇总条目数=2; 二次投递=1; 投递记录数=2; 同一提醒=true | 同上 | PASS
 AC2 | 同一条目对同一经理重复触发时不重复提醒 | 首次新建=1; 二次新建=0; 二次去重跳过=1; 提醒条数=1; 绑定明细数=1 | 同上 | PASS
 AC3 | 18:00 后审批产生的提醒在次日 09:00 发出，审批日不丢（时间模拟） | 审批日=2026-12-05; 投递日=2026-12-06; 明细审批日=2026-12-05; 计划投递=2026-12-06 09:00; 当天20:00投递=0; 次日08:59投递=0; 次日09:00投递=1; 终态=sent | 同上 | PASS
+AC3b | 跨审批日的提醒不合并：19:30 的提醒不会被次日早上审批的条目提前发走 | 提醒条数=2; 审批日=2026-12-05,2026-12-06; 新建提醒=1; 首条计划=2026-12-06 09:00; 次日08:00投递=1; 次日08:00首条状态=pending; 次日09:00投递=1; 首条终态=sent | 同上 | PASS
 AC4 | 提醒接收人只有员工账号，不含会员账号 | 收件人数=1; 收件账号类型=employee; 含会员账号=false; 提醒归属人=经理true; 会员匹配跳过数=1 | 同上 | PASS
-汇总：共 5 条判据，PASS 5 条，FAIL 0 条
+汇总：共 6 条判据，PASS 6 条，FAIL 0 条
 ```
 
 （表中「同上」表示实测值与期望值逐字相同，完整原样输出见日志文件。）
@@ -242,11 +253,43 @@ AC4 | 提醒接收人只有员工账号，不含会员账号 | 收件人数=1; �
 | 12-06 08:59 dispatch | `delivered=0, not_due=1` |
 | 12-06 09:00 dispatch | `delivered=1`，`status=sent` |
 
-- 说明：`digest_date` 是**投递日**不是审批日；审批日由 `entry_date` 与 `intel_alert_items.approved_date` 完整保留，
-  因此不存在日期错位。18:00 之后审批时两者相差一天是设计语义，不是缺陷。
+- 说明：`entry_date` 是**审批日**，也是汇总的合并与去重键；`digest_date`/`scheduled_at` 只是投递日与投递时刻。
+  18:00 之后审批时两者相差一天是设计语义，不是日期错位；也正因键是审批日，12-06 早上新审批的条目
+  不会并进这条 12-05 的汇总（见 AC3b）。
 - 证据：`tests/test_ac3_schedule.py`（4 个用例：次日计划、跨日投递、17:59/18:00 边界、未发送不可置已读）；
 - 实测：4 passed。
 
+### AC3b 跨审批日不合并：19:30 的提醒不会被次日早上的条目提前发走
+
+这是唯一键用审批日后新增的回归用例（`tests/test_ac3b_cross_day_split.py`）：
+
+- 输入：2026-12-05 19:30 审批 1 条（`score=95`）→ 12-06 08:00 再审批 1 条（`score=96`），同一位会员经理；
+- 操作：`python -m pytest tests/test_ac3b_cross_day_split.py -q`，并按 08:00、09:00 两个时刻各 dispatch 一次；
+- 实测事实链：
+
+| 观测点 | 实测值 |
+| --- | --- |
+| 提醒条数 | 2（`entry_date` 分别为 2026-12-05、2026-12-06） |
+| 08:00 审批返回 | `created_alerts=1`（新建，不并入 19:30 那条） |
+| 19:30 那条 `digest_date` / `scheduled_at` | 2026-12-06 / 2026-12-06 09:00 +08:00（未被改动） |
+| 08:00 那条 `scheduled_at` | 2026-12-06 08:00 +08:00（立即） |
+| 12-06 08:00 dispatch | `delivered=1, not_due=1`（只发 08:00 那条） |
+| 12-06 08:00 时 19:30 那条状态 | `pending` |
+| 12-06 09:00 dispatch | `delivered=1`，19:30 那条 `status=sent` |
+
+- 断言片段（仓库内真实代码）：
+
+```python
+    alerts = sorted(env.alerts(), key=lambda alert: alert.entry_date)
+    assert [alert.entry_date for alert in alerts] == [date(2026, 12, 5), date(2026, 12, 6)]
+    assert alerts[0].scheduled_at.replace(tzinfo=timezone.utc).astimezone(TZ) == at(9, 0, day=6)
+    at_eight = env.dispatch()
+    assert at_eight.delivered == 1 and at_eight.not_due == 1
+    assert sorted(env.alerts(), key=lambda alert: alert.entry_date)[0].status == "pending"
+```
+
+- 证据：`tests/test_ac3b_cross_day_split.py`（2 个用例：跨日拆分、次日早上追加只并入 12-06 那条）；
+- 实测：2 passed；`docs/checks/ac-checks.log` 中 AC3b 一行逐字同上。
 ### AC4 提醒接收人只有员工账号，不含会员账号
 
 - 输入：同一条目同时匹配会员经理甲（`account_type=employee`）与一位会员账号（`account_type=member`，`score=99`）；
@@ -276,7 +319,11 @@ python scripts/api_smoke.py
 `dispatch.delivered=1` → 会员经理 `GET /api/intel/alerts?status=sent` 返回 `total=1,item_count=3,urgent_count=1`、
 `entry_date=2026-12-05`、`digest_date=2026-12-05`、明细 `approved_date=2026-12-05` → 标记已读 `status=read` →
 再审批第 4 条：`merged_items=1`，`status=pending`、`revision=2`、`item_count=4`，再次 dispatch `delivered=1`，
-通知记录 2 条且指向同一提醒 → 另一个经理 `total=0` → 会员账号访问 403。
+通知记录 2 条且指向同一提醒 → 会员经理丙：12-05 19:30 审批（`created_alerts=1`）、12-06 08:00 再审批
+（`created_alerts=1`，新建而不是并入）→ `status=all` 返回 `total=2`、`entry_date=[2026-12-05, 2026-12-06]`、
+两条 `digest_date` 均为 2026-12-06 → 08:00 dispatch `delivered=1, not_due=1`，12-05 那条仍 `pending` → 
+09:00 dispatch `delivered=1`，两条都 `sent`；通知记录中 12-05 那条只有 1 条、12-06 那条 1 条 → 另一个经理
+`total=0` → 会员账号访问 403。
 
 ### 迁移复现（升级 + 回滚）
 
@@ -287,12 +334,15 @@ INTEL_DATABASE_URL=sqlite+pysqlite:///./var/migration-check.db python -m alembic
 python -m alembic current
 ```
 
-实测：`Running upgrade  -> 0001_init`、`Running upgrade 0001_init -> 0002_entry_date`，`current` 为 `0002_entry_date (head)`；
-回滚打印 `Running downgrade 0002_entry_date -> 0001_init`，`current` 变回 `0001_init`，两条命令退出码均为 0。
-日志：`docs/checks/alembic-upgrade.log`、`docs/checks/alembic-downgrade.log`。
+实测：`Running upgrade  -> 0001_init`、`Running upgrade 0001_init -> 0002_entry_date`、
+`Running upgrade 0002_entry_date -> 0003_entry_key`，`current` 为 `0003_entry_key (head)`；
+一次回滚打印 `Running downgrade 0003_entry_key -> 0002_entry_date`，`current` 变回 `0002_entry_date`，
+两条命令退出码均为 0。日志：`docs/checks/alembic-upgrade.log`、`docs/checks/alembic-downgrade.log`。
 
-迁移把 `entry_date` 回填为 `digest_date`、把 `approved_date` 回填为所属汇总的 `entry_date`，再收紧为非空并建索引，
-因此历史数据升级后同样可追溯（历史行缺少真实审批时刻时只能按投递日近似，见第 11 节）。
+0002 把 `entry_date` 回填为 `digest_date`、把 `approved_date` 回填为所属汇总的 `entry_date`，再收紧为非空并建索引；
+0003 把唯一键从 `(org_id, manager_id, digest_date)` 换成 `(org_id, manager_id, entry_date)`（SQLite 用
+`batch_alter_table(recreate="always")` 重建表，PG 上是普通的 drop/add constraint）。历史数据升级后同样可追溯
+（升级前的存量行缺少真实审批时刻时只能按投递日近似，见第 11 节）。
 
 ## 8. 对接点（依赖桩说明）
 
@@ -314,7 +364,7 @@ python -m alembic current
 | `staff` | 员工与会员账号投影 | `account_type` 决定能否接收提醒 |
 | `intel_items` | 情报条目 | 软删除 `deleted_at`；`approved_at` 是审批真实时刻 |
 | `intel_matches` | 条目 × 经理匹配分与状态 | 唯一 `(org_id, intel_item_id, manager_id)` |
-| `intel_alerts` | 汇总提醒 | 唯一 `(org_id, manager_id, digest_date)`；`entry_date`（审批日）与 `digest_date`（投递日）均有索引 |
+| `intel_alerts` | 汇总提醒 | 唯一 `(org_id, manager_id, entry_date)`（审批日是合并键）；`entry_date`（审批日）与 `digest_date`（投递日）均有索引 |
 | `intel_alert_items` | 提醒明细（含紧急标记） | 唯一 `(org_id, manager_id, intel_item_id)` 去重落库；`approved_date` 非空 + 索引 |
 | `notification_outbox` | 站内通知投递台账 | 记录收件人账号类型与 `alert_id`，同一条提醒二次投递会新增一行 |
 
@@ -325,12 +375,12 @@ python -m alembic current
 
 | 文件 | 内容 |
 | --- | --- |
-| `docs/checks/pytest.log` | `python -m pytest -q` 的输出（30 个通过点，退出码 0） |
-| `docs/checks/pytest-verbose.log` | 逐用例名称与末行 `30 passed`，便于对照 AC |
-| `docs/checks/ac-checks.log` | 5 条验收判据的期望值与实测值 |
-| `docs/checks/api-smoke.log` | 接口层端到端输出（含已读后追加补发） |
-| `docs/checks/alembic-upgrade.log` | 迁移升级输出（0001 → 0002） |
-| `docs/checks/alembic-downgrade.log` | 迁移回滚输出（0002 → 0001） |
+| `docs/checks/pytest.log` | `python -m pytest -q` 的输出（32 个通过点，退出码 0） |
+| `docs/checks/pytest-verbose.log` | 逐用例名称与末行 `32 passed`，便于对照 AC |
+| `docs/checks/ac-checks.log` | 6 条验收判据的期望值与实测值 |
+| `docs/checks/api-smoke.log` | 接口层端到端输出（含已读后补发、跨审批日拆分） |
+| `docs/checks/alembic-upgrade.log` | 迁移升级输出（0001 → 0002 → 0003） |
+| `docs/checks/alembic-downgrade.log` | 迁移回滚输出（0003 → 0002） |
 
 日志为命令的原始输出（首行命令、次行退出码），唯一改动是把本机绝对路径替换成 `<repo>`，其余未修饰。
 
@@ -339,7 +389,8 @@ python -m alembic current
 - 业务时区为全局配置（默认 Asia/Shanghai）；若未来按经理所在时区分组，需要把时区放进 `staff` 并改写 `plan_schedule`。
 - 汇总是「一条记录 + 版本号」模型；已读后再追加新条目会把该条重置为待发并立即重新投递，不会另起第二条，
   因此工作台看到的是当天最新合并结果，历史版本只保留 `revision` 计数（如需逐版快照，可加明细表归档）。
-- 合并多批条目时 `entry_date` 取最早审批日，所以一条汇总的 `entry_date` 表示「这批里最早那天审批的」；
+- 合并键是审批日：同一经理同一天内 18:00 前后各审批一条时仍是同一条汇总，投递时刻按较晚的顺延计划算，
+  即整条汇总次日 09:00 发出（当天即时那条也一起延后），避免同一审批日被拆成两条；跨审批日则一定拆成两条。
   每条条目的准确审批日以 `intel_alert_items.approved_date` 为准。
 - 历史数据升级（0002 迁移）时若缺少真实审批时刻，`entry_date` 退回 `digest_date`、`approved_date` 退回汇总的 `entry_date`，
   仅对升级前的存量行近似；升级后新写入的行都取真实 `approved_at`。

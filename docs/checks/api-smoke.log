@@ -11,17 +11,17 @@
     {
       "step": "approve_items",
       "last_review": {
-        "item_id": "54bbcd82-83c2-4fb3-9ed4-cae4af003525",
+        "item_id": "237fcd4d-2e85-47fd-ab39-5087fb3ddb0b",
         "created_alerts": 0,
         "merged_items": 1,
         "duplicate_skipped": 0,
         "low_relevance_skipped": 0,
         "non_employee_skipped": 0,
         "alert_ids": [
-          "356a0a55-300f-4515-9fbe-818c227fb3df"
+          "169a1d7c-e8e6-44a7-86eb-a0146c1fac04"
         ],
         "manager_ids": [
-          "95127dcb-63b9-416d-a78f-8514c7650dc8"
+          "019de61e-a7aa-4ef2-add8-6ae36ea597ab"
         ]
       }
     },
@@ -33,7 +33,7 @@
         "refused": 0,
         "not_due": 0,
         "alert_ids": [
-          "356a0a55-300f-4515-9fbe-818c227fb3df"
+          "169a1d7c-e8e6-44a7-86eb-a0146c1fac04"
         ]
       }
     },
@@ -65,6 +65,30 @@
       "notification_count": 2
     },
     {
+      "step": "cross_day_split",
+      "entry_dates": [
+        "2026-12-05",
+        "2026-12-06"
+      ],
+      "digest_dates": [
+        "2026-12-06",
+        "2026-12-06"
+      ],
+      "dispatch_at_0800": {
+        "delivered": 1,
+        "not_due": 1
+      },
+      "status_at_0800": {
+        "2026-12-05": "pending",
+        "2026-12-06": "sent"
+      },
+      "dispatch_at_0900": 1,
+      "final_statuses": [
+        "sent",
+        "sent"
+      ]
+    },
+    {
       "step": "other_manager_total",
       "total": 0
     },
@@ -75,16 +99,28 @@
   ],
   "notifications": [
     {
-      "recipient_id": "95127dcb-63b9-416d-a78f-8514c7650dc8",
+      "recipient_id": "019de61e-a7aa-4ef2-add8-6ae36ea597ab",
       "recipient_account_type": "employee",
-      "alert_id": "356a0a55-300f-4515-9fbe-818c227fb3df",
-      "message_ref": "stub-d68087a8737b"
+      "alert_id": "169a1d7c-e8e6-44a7-86eb-a0146c1fac04",
+      "message_ref": "stub-f00d534f6d09"
     },
     {
-      "recipient_id": "95127dcb-63b9-416d-a78f-8514c7650dc8",
+      "recipient_id": "019de61e-a7aa-4ef2-add8-6ae36ea597ab",
       "recipient_account_type": "employee",
-      "alert_id": "356a0a55-300f-4515-9fbe-818c227fb3df",
-      "message_ref": "stub-d56ab158fddb"
+      "alert_id": "169a1d7c-e8e6-44a7-86eb-a0146c1fac04",
+      "message_ref": "stub-c6156a45670a"
+    },
+    {
+      "recipient_id": "5df7f322-1f3e-41ce-89a0-662a8f1d7000",
+      "recipient_account_type": "employee",
+      "alert_id": "d88e5b35-4c58-43a9-92ab-74f5b10bd54e",
+      "message_ref": "stub-a5ee3d726899"
+    },
+    {
+      "recipient_id": "5df7f322-1f3e-41ce-89a0-662a8f1d7000",
+      "recipient_account_type": "employee",
+      "alert_id": "f8d7f577-c5f2-4206-9968-0e5481dfea49",
+      "message_ref": "stub-d22b5f99eb3b"
     }
   ]
 }

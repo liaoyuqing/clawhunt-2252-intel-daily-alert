@@ -5,3 +5,4 @@ INFO  [alembic.runtime.migration] Context impl SQLiteImpl.
 INFO  [alembic.runtime.migration] Will assume non-transactional DDL.
 INFO  [alembic.runtime.migration] Running upgrade  -> 0001_init, 初始表结构：情报条目、匹配、提醒汇总、提醒明细、通知发件箱。
 INFO  [alembic.runtime.migration] Running upgrade 0001_init -> 0002_entry_date, 新增审批日字段：intel_alerts.entry_date 与 intel_alert_items.approved_date。
+INFO  [alembic.runtime.migration] Running upgrade 0002_entry_date -> 0003_entry_key, 汇总唯一键由投递日改为审批日：同一天审批的条目合并，跨天不混。

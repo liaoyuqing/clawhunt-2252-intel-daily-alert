@@ -73,7 +73,9 @@ def test_dispatch_waits_until_next_day_0900(engine, clock, settings, seed, notif
         assert alert.sent_at is not None
 
 
-def test_boundary_1759_same_day_and_1800_next_day(engine, clock, settings, seed):
+def test_boundary_1759_and_1800_merge_within_same_entry_date(engine, clock, settings, seed):
+    """同一天 17:59 与 18:00 各审批一条：同一审批日合并为一条，按较晚的计划次日 09:00 发出。"""
+
     manager = seed["manager_a"]
 
     early_item, _ = make_item(engine, [(manager, 90)], title="17:59 审批")
@@ -81,23 +83,27 @@ def test_boundary_1759_same_day_and_1800_next_day(engine, clock, settings, seed)
     with Session(engine) as session:
         _approve(session, early_item, seed["editor"], clock, settings)
         session.commit()
-        alert = session.scalars(
-            select(IntelAlert).where(IntelAlert.title.like("%2026-12-05%"))
-        ).first()
-        assert alert is not None
-        assert alert.digest_date == date(2026, 12, 5)
+        alert = session.scalars(select(IntelAlert)).one()
+        assert alert.entry_date == date(2026, 12, 5)
+        assert alert.digest_date == date(2026, 12, 5), "首条按立即投递计划"
 
     late_item, _ = make_item(engine, [(manager, 90)], title="18:00 审批")
     clock.set(shanghai(2026, 12, 5, 18, 0))
     with Session(engine) as session:
-        _approve(session, late_item, seed["editor"], clock, settings)
+        result = _approve(session, late_item, seed["editor"], clock, settings)
         session.commit()
-        alerts = session.scalars(
-            select(IntelAlert).order_by(IntelAlert.digest_date)
-        ).all()
-        assert len(alerts) == 2
-        assert alerts[1].digest_date == date(2026, 12, 6)
-        assert alerts[1].entry_date == date(2026, 12, 5)
+        assert result.created_alerts == 0
+        assert result.merged_items == 1
+        alerts = session.scalars(select(IntelAlert)).all()
+        assert len(alerts) == 1, "同一审批日只有一条汇总，18:00 那条不会另起一条"
+        alert = alerts[0]
+        assert alert.entry_date == date(2026, 12, 5)
+        assert alert.digest_date == date(2026, 12, 6), "合并后取较晚计划，投递日顺延到次日"
+        assert alert.scheduled_at.replace(tzinfo=timezone.utc).astimezone(
+            SHANGHAI
+        ) == datetime(2026, 12, 6, 9, 0, tzinfo=SHANGHAI)
+        assert alert.item_count == 2
+        assert alert.status == "pending"
 
 
 def test_pending_alert_not_readable_as_read_before_sent(client, seed, engine, clock, settings):

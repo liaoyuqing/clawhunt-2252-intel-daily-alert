@@ -93,16 +93,17 @@ class IntelMatch(OrgScopedMixin, Base):
 
 
 class IntelAlert(OrgScopedMixin, Base):
-    """会员经理汇总提醒：同一经理同一投递日只有一条，多条条目合并进同一条汇总。
+    """会员经理汇总提醒：同一经理同一审批日只有一条，多条条目合并进同一条汇总。
 
-    entry_date 是这批条目的归属审批日（本地日期），digest_date 是投递日。
-    18:00 之后审批时两者相差一天（12-05 审批 → 12-06 09:00 投递），
-    审批日由 entry_date 与 intel_alert_items.approved_date 完整保留，不会错位。
+    entry_date 是这批条目的归属审批日（本地日期），唯一键 (org_id, manager_id, entry_date)
+    以它为合并与去重的键；digest_date 只是投递日。18:00 之后审批时两者相差一天
+    （12-05 19:30 审批 → entry_date 12-05、digest_date 12-06、09:00 投递），
+    因此 12-06 早上审批的条目会新建另一条汇总，不会把 12-05 那条提前发走。
     """
 
     __tablename__ = "intel_alerts"
     __table_args__ = (
-        UniqueConstraint("org_id", "manager_id", "digest_date", name="uq_intel_alert_manager_day"),
+        UniqueConstraint("org_id", "manager_id", "entry_date", name="uq_intel_alert_manager_entry"),
     )
 
     manager_id: Mapped[uuid.UUID] = mapped_column(

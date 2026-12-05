@@ -62,6 +62,7 @@ def main() -> int:
     editor_id = uuid.uuid4()
     manager_id = uuid.uuid4()
     other_manager_id = uuid.uuid4()
+    late_manager_id = uuid.uuid4()
     member_id = uuid.uuid4()
     with Session(engine) as session:
         session.add_all(
@@ -69,6 +70,7 @@ def main() -> int:
                 Staff(id=editor_id, org_id=ORG, name="情报编辑", role=ROLE_INTEL_EDITOR, account_type=EMPLOYEE),
                 Staff(id=manager_id, org_id=ORG, name="会员经理甲", role=ROLE_MEMBER_MANAGER, account_type=EMPLOYEE),
                 Staff(id=other_manager_id, org_id=ORG, name="会员经理乙", role=ROLE_MEMBER_MANAGER, account_type=EMPLOYEE),
+                Staff(id=late_manager_id, org_id=ORG, name="会员经理丙", role=ROLE_MEMBER_MANAGER, account_type=EMPLOYEE),
                 Staff(id=member_id, org_id=ORG, name="会员联系人", role="member", account_type=MEMBER),
             ]
         )
@@ -77,6 +79,7 @@ def main() -> int:
     editor_headers = {"X-Staff-Id": str(editor_id)}
     manager_headers = {"X-Staff-Id": str(manager_id)}
     other_headers = {"X-Staff-Id": str(other_manager_id)}
+    late_headers = {"X-Staff-Id": str(late_manager_id)}
     member_headers = {"X-Staff-Id": str(member_id)}
 
     steps: list[dict] = []
@@ -173,6 +176,79 @@ def main() -> int:
                 "item_count": reopened["items"][0]["item_count"],
                 "delivered": merged_dispatch.json()["delivered"],
                 "notification_count": len(notifier.calls),
+            }
+        )
+
+        # 跨审批日：12-05 19:30 审批的提醒不能被 12-06 08:00 的新条目提前发走。
+        clock.set(datetime(2026, 12, 5, 19, 30, tzinfo=TZ))
+        evening = client.post(
+            "/api/intel/items",
+            headers=editor_headers,
+            json={
+                "title": "12-05 晚间审批的政策条目",
+                "company_name": "示例企业丙",
+                "deadline": "2026-12-20",
+                "source_url": "https://intel.example.test/policy/smoke-crossday-1",
+                "score": 94,
+                "matches": [{"manager_id": str(late_manager_id), "score": 94, "status": "confirmed"}],
+            },
+        )
+        assert evening.status_code == 201, evening.text
+        evening_review = client.post(
+            "/api/intel/items/" + evening.json()["id"] + "/approve", headers=editor_headers
+        )
+        assert evening_review.json()["created_alerts"] == 1, evening_review.text
+
+        clock.set(datetime(2026, 12, 6, 8, 0, tzinfo=TZ))
+        morning = client.post(
+            "/api/intel/items",
+            headers=editor_headers,
+            json={
+                "title": "12-06 早上审批的政策条目",
+                "company_name": "示例企业丙",
+                "deadline": "2026-12-20",
+                "source_url": "https://intel.example.test/policy/smoke-crossday-2",
+                "score": 94,
+                "matches": [{"manager_id": str(late_manager_id), "score": 94, "status": "confirmed"}],
+            },
+        )
+        assert morning.status_code == 201, morning.text
+        morning_review = client.post(
+            "/api/intel/items/" + morning.json()["id"] + "/approve", headers=editor_headers
+        )
+        assert morning_review.json()["created_alerts"] == 1, morning_review.text
+
+        split = client.get("/api/intel/alerts?status=all", headers=late_headers).json()
+        assert split["total"] == 2, split
+        entry_dates = sorted(item["entry_date"] for item in split["items"])
+        assert entry_dates == ["2026-12-05", "2026-12-06"], split
+        assert all(item["digest_date"] == "2026-12-06" for item in split["items"]), split
+        assert all(item["item_count"] == 1 for item in split["items"]), split
+
+        morning_dispatch = client.post("/api/intel/dispatch", headers=editor_headers).json()
+        assert morning_dispatch["delivered"] == 1, morning_dispatch
+        assert morning_dispatch["not_due"] == 1, morning_dispatch
+        mid = client.get("/api/intel/alerts?status=all", headers=late_headers).json()
+        status_by_entry = {item["entry_date"]: item["status"] for item in mid["items"]}
+        assert status_by_entry == {"2026-12-05": "pending", "2026-12-06": "sent"}, mid
+
+        clock.set(datetime(2026, 12, 6, 9, 0, tzinfo=TZ))
+        nine = client.post("/api/intel/dispatch", headers=editor_headers).json()
+        assert nine["delivered"] == 1, nine
+        after_crossday = client.get("/api/intel/alerts", headers=late_headers).json()
+        assert all(item["status"] == "sent" for item in after_crossday["items"]), after_crossday
+        steps.append(
+            {
+                "step": "cross_day_split",
+                "entry_dates": entry_dates,
+                "digest_dates": [item["digest_date"] for item in split["items"]],
+                "dispatch_at_0800": {
+                    "delivered": morning_dispatch["delivered"],
+                    "not_due": morning_dispatch["not_due"],
+                },
+                "status_at_0800": status_by_entry,
+                "dispatch_at_0900": nine["delivered"],
+                "final_statuses": [item["status"] for item in after_crossday["items"]],
             }
         )
 

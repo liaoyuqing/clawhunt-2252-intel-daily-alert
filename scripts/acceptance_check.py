@@ -273,6 +273,49 @@ def check_ac3() -> tuple[str, str, str, str]:
     )
 
 
+def check_ac3b() -> tuple[str, str, str, str]:
+    """跨审批日拆分：12-05 19:30 的提醒不能被 12-06 08:00 的新条目提前发走。"""
+
+    env = Env(at(19, 30))
+    late_id = env.add_item("12-05 19:30 审批条目", [(env.manager, 95)], deadline=date(2026, 12, 20))
+    env.approve(late_id)
+
+    env.clock.set(at(8, 0, day=6))
+    morning_id = env.add_item("12-06 08:00 审批条目", [(env.manager, 96)], deadline=date(2026, 12, 20))
+    review = env.approve(morning_id)
+
+    alerts = sorted(env.alerts(), key=lambda alert: alert.entry_date)
+    first_plan = alerts[0].scheduled_at.replace(tzinfo=timezone.utc).astimezone(TZ).strftime("%Y-%m-%d %H:%M")
+
+    at_eight = env.dispatch()
+    first_status_at_eight = sorted(env.alerts(), key=lambda alert: alert.entry_date)[0].status
+
+    env.clock.set(at(9, 0, day=6))
+    on_time = env.dispatch()
+    final_first = sorted(env.alerts(), key=lambda alert: alert.entry_date)[0]
+
+    actual = (
+        "提醒条数=" + str(len(alerts))
+        + "; 审批日=" + ",".join(alert.entry_date.isoformat() for alert in alerts)
+        + "; 新建提醒=" + str(review.created_alerts)
+        + "; 首条计划=" + first_plan
+        + "; 次日08:00投递=" + str(at_eight.delivered)
+        + "; 次日08:00首条状态=" + first_status_at_eight
+        + "; 次日09:00投递=" + str(on_time.delivered)
+        + "; 首条终态=" + final_first.status
+    )
+    expected = (
+        "提醒条数=2; 审批日=2026-12-05,2026-12-06; 新建提醒=1; 首条计划=2026-12-06 09:00; "
+        "次日08:00投递=1; 次日08:00首条状态=pending; 次日09:00投递=1; 首条终态=sent"
+    )
+    return (
+        "AC3b",
+        "跨审批日的提醒不合并：19:30 的提醒不会被次日早上审批的条目提前发走",
+        expected,
+        actual,
+    )
+
+
 def check_ac4() -> tuple[str, str, str, str]:
     env = Env(at(10, 0))
     item_id = env.add_item(
@@ -300,12 +343,13 @@ def check_ac4() -> tuple[str, str, str, str]:
     return ("AC4", "提醒接收人只有员工账号，不含会员账号", expected, actual)
 
 
-CHECKS = (check_ac1, check_ac1b, check_ac2, check_ac3, check_ac4)
+CHECKS = (check_ac1, check_ac1b, check_ac2, check_ac3, check_ac3b, check_ac4)
 EVIDENCE = {
     "AC1": "tests/test_ac1_digest_merge.py",
     "AC1b": "tests/test_ac1b_merge_after_sent.py",
     "AC2": "tests/test_ac2_dedup.py",
     "AC3": "tests/test_ac3_schedule.py",
+    "AC3b": "tests/test_ac3b_cross_day_split.py",
     "AC4": "tests/test_ac4_recipients.py",
 }
 

@@ -2,7 +2,8 @@
 
 规则（对应订单 2252 本单范围）：
 1. 条目审批通过时，对 score >= 85 且匹配状态为 suggested/confirmed 的匹配生成提醒；
-2. 同一经理同一投递日的多条提醒合并为一条汇总（列出条目标题、相关企业、截止日期、原文链接）；
+2. 同一经理同一审批日（entry_date）的多条提醒合并为一条汇总（列出条目标题、相关企业、截止日期、原文链接）；
+   entry_date 是合并与去重的唯一键，digest_date 只是投递日；
 3. 截止日期在 3 天内的条目标记【紧急】；
 4. 同一条目对同一经理只提醒一次（intel_alert_items 上 (org_id, manager_id, intel_item_id) 唯一）；
 5. 18:00 及以后审批通过产生提醒的投递时间顺延到次日 09:00；审批日不丢：
@@ -193,16 +194,20 @@ def get_or_create_alert(
     digest_date: date,
     entry_date: date,
 ) -> tuple[IntelAlert, bool]:
-    """按 (org, 经理, 投递日) 取汇总提醒；不存在则创建。同日多条目因此合并为一条。
+    """按 (org, 经理, 审批日 entry_date) 取汇总提醒；不存在则创建。
 
-    entry_date 是本批条目的归属审批日；多批合并时保留最早的那一个（口径见 README）。
+    entry_date 是合并与去重的唯一键：同一经理同一天审批的条目落到同一条汇总；
+    18:00 之后审批、投递日顺延到次日的条目仍归属审批日，不会和次日早上新审批的条目
+    合并（否则会把前一天的提醒提前到早上发出）。digest_date 只表示投递日。
+    同一审批日内若两批的计划投递时刻不同，取较晚的一个，避免后一批按 18:00 规则
+    顺延时被先前的「立即投递」覆盖。
     """
 
     alert = session.scalars(
         select(IntelAlert).where(
             IntelAlert.org_id == org_id,
             IntelAlert.manager_id == manager.id,
-            IntelAlert.digest_date == digest_date,
+            IntelAlert.entry_date == entry_date,
             IntelAlert.deleted_at.is_(None),
         )
     ).first()
@@ -220,10 +225,9 @@ def get_or_create_alert(
         session.add(alert)
         session.flush()
         return alert, True
-    if alert.entry_date is None or entry_date < alert.entry_date:
-        alert.entry_date = entry_date
-    if as_utc(scheduled_at) < as_utc(alert.scheduled_at):
+    if as_utc(scheduled_at) > as_utc(alert.scheduled_at):
         alert.scheduled_at = as_utc(scheduled_at)
+        alert.digest_date = digest_date
     return alert, False
 
 
@@ -231,7 +235,7 @@ def _reopen_if_delivered(alert: IntelAlert, clock: Clock) -> bool:
     """已发出的汇总又追加了新条目时，重置为待发并立即补发（同一 alert_id 二次投递）。
 
     * 正文与计数由调用方随后的 refresh_digest 重渲染；
-    * revision + 1 记录「同一投递日内再次投递」；
+    * revision + 1 记录「同一审批日内再次投递」；
     * scheduled_at 置为当前时刻，调度器下一轮立即补发，不会被原来的投递时间挡住。
     """
 
