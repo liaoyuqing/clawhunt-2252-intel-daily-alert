@@ -263,6 +263,8 @@ python -m alembic current
 | `docs/checks/api-smoke.log` | 接口层端到端输出 |
 | `docs/checks/alembic-upgrade.log` | 迁移执行输出 |
 
+日志为命令的原始输出（首行命令、次行退出码），唯一改动是把本机绝对路径替换成 `<repo>`，其余未修饰。
+
 ## 11. 已知限制
 
 - 业务时区为全局配置（默认 Asia/Shanghai）；若未来按经理所在时区分组，需要把时区放进 `staff` 并改写 `plan_schedule`。
