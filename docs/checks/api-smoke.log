@@ -11,17 +11,17 @@
     {
       "step": "approve_items",
       "last_review": {
-        "item_id": "237fcd4d-2e85-47fd-ab39-5087fb3ddb0b",
+        "item_id": "b0b8039f-78fe-4c59-9ff0-fcb04c857987",
         "created_alerts": 0,
         "merged_items": 1,
         "duplicate_skipped": 0,
         "low_relevance_skipped": 0,
         "non_employee_skipped": 0,
         "alert_ids": [
-          "169a1d7c-e8e6-44a7-86eb-a0146c1fac04"
+          "22161770-4e75-4851-a014-2a371c1d2f38"
         ],
         "manager_ids": [
-          "019de61e-a7aa-4ef2-add8-6ae36ea597ab"
+          "4bc4f73c-e9a8-49a9-8889-2493695360dc"
         ]
       }
     },
@@ -32,8 +32,9 @@
         "delivered": 1,
         "refused": 0,
         "not_due": 0,
+        "failed": 0,
         "alert_ids": [
-          "169a1d7c-e8e6-44a7-86eb-a0146c1fac04"
+          "22161770-4e75-4851-a014-2a371c1d2f38"
         ]
       }
     },
@@ -99,28 +100,28 @@
   ],
   "notifications": [
     {
-      "recipient_id": "019de61e-a7aa-4ef2-add8-6ae36ea597ab",
+      "recipient_id": "4bc4f73c-e9a8-49a9-8889-2493695360dc",
       "recipient_account_type": "employee",
-      "alert_id": "169a1d7c-e8e6-44a7-86eb-a0146c1fac04",
-      "message_ref": "stub-f00d534f6d09"
+      "alert_id": "22161770-4e75-4851-a014-2a371c1d2f38",
+      "message_ref": "stub-162bc4f0f41d"
     },
     {
-      "recipient_id": "019de61e-a7aa-4ef2-add8-6ae36ea597ab",
+      "recipient_id": "4bc4f73c-e9a8-49a9-8889-2493695360dc",
       "recipient_account_type": "employee",
-      "alert_id": "169a1d7c-e8e6-44a7-86eb-a0146c1fac04",
-      "message_ref": "stub-c6156a45670a"
+      "alert_id": "22161770-4e75-4851-a014-2a371c1d2f38",
+      "message_ref": "stub-cc8b20e8d5eb"
     },
     {
-      "recipient_id": "5df7f322-1f3e-41ce-89a0-662a8f1d7000",
+      "recipient_id": "ef021720-bdd6-47a9-87a6-0c0ff2b4d339",
       "recipient_account_type": "employee",
-      "alert_id": "d88e5b35-4c58-43a9-92ab-74f5b10bd54e",
-      "message_ref": "stub-a5ee3d726899"
+      "alert_id": "a7b05d86-fe5b-4684-a5c3-72f51d8a0497",
+      "message_ref": "stub-f682f211eedd"
     },
     {
-      "recipient_id": "5df7f322-1f3e-41ce-89a0-662a8f1d7000",
+      "recipient_id": "ef021720-bdd6-47a9-87a6-0c0ff2b4d339",
       "recipient_account_type": "employee",
-      "alert_id": "f8d7f577-c5f2-4206-9968-0e5481dfea49",
-      "message_ref": "stub-d22b5f99eb3b"
+      "alert_id": "9826d2eb-576c-4f3b-8b71-054c104a74ad",
+      "message_ref": "stub-aa6b170bcb29"
     }
   ]
 }

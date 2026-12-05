@@ -5,7 +5,7 @@ from __future__ import annotations
 from fastapi import FastAPI
 
 from app.api.intel import router as intel_router
-from app.config import Settings, load_settings
+from app.config import Settings, load_settings, validate_production_settings
 from app.core.clock import Clock, SystemClock
 from app.db import build_engine, build_session_factory
 from app.models.base import Base
@@ -19,6 +19,8 @@ def create_app(
     engine=None,
 ) -> FastAPI:
     resolved_settings = settings or load_settings()
+    # 生产环境启动校验：未配置通知端点直接拒绝启动，避免回落到内存桩。
+    validate_production_settings(resolved_settings)
     resolved_clock = clock or SystemClock()
     resolved_engine = engine or build_engine(resolved_settings)
 

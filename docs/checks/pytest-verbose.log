@@ -8,16 +8,19 @@ configfile: pytest.ini
 testpaths: tests
 plugins: hypothesis-6.170.27, asyncio-1.5.0, cov-6.0.0, html-4.2.0, metadata-3.1.1, playwright-0.10.0, timeout-2.3.1, xdist-3.6.1, anyio-4.15.1, hydra-core-1.3.2, typeguard-4.5.2
 asyncio: mode=Mode.STRICT, debug=False, asyncio_default_fixture_loop_scope=None, asyncio_default_test_loop_scope=function
-collected 32 items
+collected 43 items
 
-tests\test_ac1_digest_merge.py ..                                        [  6%]
-tests\test_ac1b_merge_after_sent.py ..                                   [ 12%]
-tests\test_ac2_dedup.py ..                                               [ 18%]
-tests\test_ac3_schedule.py ....                                          [ 31%]
-tests\test_ac3b_cross_day_split.py ..                                    [ 37%]
-tests\test_ac4_recipients.py ....                                        [ 50%]
-tests\test_digest_rules.py ......                                        [ 68%]
-tests\test_security_gateway.py ......                                    [ 87%]
+tests\test_ac1_digest_merge.py ..                                        [  4%]
+tests\test_ac1b_merge_after_sent.py ..                                   [  9%]
+tests\test_ac2_dedup.py ..                                               [ 13%]
+tests\test_ac3_schedule.py ....                                          [ 23%]
+tests\test_ac3b_cross_day_split.py ..                                    [ 27%]
+tests\test_ac4_recipients.py ....                                        [ 37%]
+tests\test_concurrency_guard.py ....                                     [ 46%]
+tests\test_digest_rules.py ......                                        [ 60%]
+tests\test_outbox_durability.py ...                                      [ 67%]
+tests\test_production_guard.py ....                                      [ 76%]
+tests\test_security_gateway.py ......                                    [ 90%]
 tests\test_security_notify.py ....                                       [100%]
 
-============================= 32 passed in 1.13s ==============================
+============================= 43 passed in 2.81s ==============================

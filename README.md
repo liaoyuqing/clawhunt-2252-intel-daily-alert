@@ -24,8 +24,9 @@
 | 提醒生成与汇总代码 | `app/services/alerting.py` |
 | 站内通知接口桩 | `app/services/notify.py`（`StubInAppNotifier`，另有 `HttpInAppNotifier` 生产适配器） |
 | 查询接口（会员经理只看本人） | `app/api/intel.py` → `GET /api/intel/alerts?status=` |
-| 单元测试（含时间模拟） | `tests/`（32 个用例，9 个文件） |
-| 数据迁移 | `alembic/versions/0001_init.py`、`0002_entry_date.py`、`0003_entry_key.py` |
+| 单元测试（含时间模拟、并发、生产校验、发件箱重试） | `tests/`（43 个用例，12 个文件） |
+| 数据迁移 | `alembic/versions/0001_init.py`、`0002_entry_date.py`、`0003_entry_key.py`、`0004_outbox_status.py` |
+| 发件箱重试入口 | `scripts/retry_outbox.py`（补发 pending / failed 通知） |
 | 运行说明与逐条验收复现 | 本 README |
 | 真实运行证据 | `docs/checks/`（测试、验收自检、接口冒烟、迁移与回滚日志） |
 
@@ -62,12 +63,14 @@ app/
 alembic/versions/0001_init.py          初始表结构迁移
 alembic/versions/0002_entry_date.py    审批日字段迁移（entry_date / approved_date）
 alembic/versions/0003_entry_key.py     唯一键从投递日切到审批日（org_id, manager_id, entry_date）
+alembic/versions/0004_outbox_status.py 通知发件箱增加 status / attempts / last_error
 scripts/
   acceptance_check.py    逐条执行 6 条验收判据并输出机器可读结果
   api_smoke.py           走一遍真实 HTTP 路径的接口冒烟（含已读后补发、跨审批日拆分）
   dispatch_tick.py       调度器入口（每分钟一次，幂等）
+  retry_outbox.py        补发发件箱里 pending / failed 的记录（崩溃或断网后的兜底）
   seed_demo.py           生成虚构演示数据
-tests/                   32 个用例（AC1/AC1b/AC2/AC3/AC3b/AC4 + 汇总规则 + 两条安全专测）
+tests/                   43 个用例（AC1/AC1b/AC2/AC3/AC3b/AC4 + 汇总规则 + 安全专测 + 并发 + 生产校验 + 发件箱持久化）
 docs/checks/             真实运行日志
 ```
 
@@ -111,6 +114,7 @@ python scripts/seed_demo.py
 | `INTEL_GATEWAY_SECRET` | 空 | 平台网关共享密钥；配置后强制校验 `X-Staff-Signature` 与 `X-Gateway-Timestamp` |
 | `INTEL_SIGNATURE_WINDOW_SECONDS` | `300` | 网关签名时间戳允许的偏差窗口（秒） |
 | `INTEL_AUTO_CREATE` | `0` | 本地开发置 1 可跳过 Alembic 直接建表 |
+| `INTEL_ENV`（或 `APP_ENV`） | `development` | 置 `production`/`prod` 时启动校验：未配置 `INTEL_NOTIFY_ENDPOINT` 直接抛 `RuntimeError` 拒绝启动 |
 
 ## 5. 接口
 
@@ -176,19 +180,22 @@ python scripts/seed_demo.py
 | 工作台查看后置为已读 | `mark_alert_read`，仅本人、仅已发送可置已读（未发送返回 409） |
 | 18:00 之后审批次日 09:00 发出 | `plan_schedule`：本地小时 `>= 18` → 次日 `INTEL_DIGEST_HOUR` 整点；否则立即进入待发 |
 | 当天汇总已发出后又来新条目（同一审批日） | `_reopen_if_delivered`：重渲染正文、重算 `item_count`/`urgent_count`、`revision + 1`、`status=pending`、`scheduled_at=now()`，下一轮 dispatch 立即补发同一条提醒；跨审批日不会走这条分支 |
+| 并发审批同一经理同一审批日只建一条汇总 | 唯一键 `(org_id, manager_id, entry_date)` + PostgreSQL `SELECT ... FOR UPDATE` + 撞键时回滚 SAVEPOINT 重新读取并合并（不抛 500） |
+| 并发投递同一条提醒不重复发送 | `dispatch_due_alerts` 用 `FOR UPDATE SKIP LOCKED` 取待发行，同一事务内改 `status=sent`；已发送的不在待发集合内 |
+| 通知发送失败不丢提醒 | 发件箱先写 `status=pending`，成功置 `sent`，失败置 `failed` + `last_error` + `attempts+1`；提醒保持 `pending`，`scripts/retry_outbox.py` 补发 |
 
 补充行为（已发出的汇总追加新条目）：同一 `alert_id` 被再次投递，`notification_outbox` 会多一条记录，
 两条记录指向同一条提醒；会员经理工作台看到的始终是当天最新的合并结果，`revision` 记录投递轮次。
 
 ## 7. 验收逐条复现
 
-先跑全量测试（预期 32 passed，退出码 0）：
+先跑全量测试（预期 43 passed，退出码 0）：
 
 ```bash
 python -m pytest -q
 ```
 
-实测：`32 passed`，退出码 0，日志 `docs/checks/pytest.log`、用例清单 `docs/checks/pytest-verbose.log`。
+实测：`43 passed`，退出码 0，日志 `docs/checks/pytest.log`、用例清单 `docs/checks/pytest-verbose.log`。
 
 再跑验收自检脚本（逐条判据，输出期望值与实测值）：
 
@@ -309,6 +316,61 @@ python -m pytest tests/test_security_gateway.py tests/test_security_notify.py -q
   显式 `INTEL_ALLOW_INSECURE_NOTIFY=1` 时才放行 http 并正常落发件箱；
 - 实测：10 passed（6 + 4）。
 
+### 并发与一致性（唯一键 + 行锁 + SAVEPOINT 降级 + SKIP LOCKED）
+
+```bash
+python -m pytest tests/test_concurrency_guard.py -q
+```
+
+四层保护与对应断言（4 passed）：
+
+| 层 | 实现 | 用例与断言 |
+| --- | --- | --- |
+| 1 数据库唯一键 | `intel_alerts` 唯一 `(org_id, manager_id, entry_date)` | 两个同键插入后表里只有 1 行 |
+| 2 行锁 | `with_row_lock()` 只在 PostgreSQL 方言下加 `FOR UPDATE` | `"FOR UPDATE" in sql`，SQLite 下 `not in` |
+| 3 撞键降级 | `_insert_alert` 在 `session.begin_nested()` 里插入，`except IntegrityError: return None`，调用方重新加锁读取并合并 | `_insert_alert` 返回 `None`、`get_or_create_alert` 返回 `created=False` 且 `alert.id` 与先建方相同 |
+| 4 投递去重 | `dispatch_due_alerts` 用 `FOR UPDATE SKIP LOCKED` 取待发，同事务置 `sent` | 两次 tick：第一次 `delivered=2`，第二次 `scanned=0`，`notifier.calls` 共 2 次 |
+
+关键实现（`app/services/alerting.py`）：
+
+```python
+    if _dialect_name(session) == "postgresql":
+        return stmt.with_for_update(skip_locked=skip_locked)
+    return stmt  # SQLite 不支持 FOR UPDATE，退化为普通查询，由唯一键兜底
+```
+
+```python
+    created = _insert_alert(session, org_id, site_id, manager, scheduled_at, digest_date, entry_date)
+    if created is not None:
+        return created, True
+    # 并发对手已提交同键汇总：重新加锁读取，退化为合并而不是 500
+    stmt = with_row_lock(build_alert_select(org_id, manager.id, entry_date), session)
+    alert = session.scalars(stmt).first()
+```
+
+### 生产环境启动校验（禁止回落到内存桩）
+
+```bash
+python -m pytest tests/test_production_guard.py -q
+```
+
+- `INTEL_ENV=production`（或 `APP_ENV=production`）且 `INTEL_NOTIFY_ENDPOINT` 为空时，`create_app()` 抛
+  `RuntimeError: 生产环境必须配置 INTEL_NOTIFY_ENDPOINT，禁止使用内存桩`，服务直接拒绝启动；
+- 生产 + `https://` 端点：`app.state.notifier` 是 `HttpInAppNotifier`；开发环境无端点：仍是 `StubInAppNotifier`；
+- 实测：4 passed。
+
+### 发件箱持久化与重试
+
+```bash
+python -m pytest tests/test_outbox_durability.py -q
+python scripts/retry_outbox.py    # 补发 pending / failed 记录
+```
+
+- 两条投递路径都先写 `notification_outbox`（`status=pending`、`attempts=1`）再发送；成功后 `status=sent`、
+  写 `delivered_at` 与 `message_ref`，失败则 `status=failed`、`last_error` 记错误摘要、`attempts+1`；
+- 投递异常时提醒保持 `pending`，`dispatch` 返回 `failed=1`，下一轮 tick 或重试脚本会补发，不会静默丢提醒；
+- 实测：3 passed（桩写 sent 行、HTTP 失败置 failed 后重试成功、dispatch 失败保留 pending 并在下一轮成功）。
+
 ### 接口层复现（不监听端口，直接走 ASGI）
 
 ```bash
@@ -334,15 +396,16 @@ INTEL_DATABASE_URL=sqlite+pysqlite:///./var/migration-check.db python -m alembic
 python -m alembic current
 ```
 
-实测：`Running upgrade  -> 0001_init`、`Running upgrade 0001_init -> 0002_entry_date`、
-`Running upgrade 0002_entry_date -> 0003_entry_key`，`current` 为 `0003_entry_key (head)`；
-一次回滚打印 `Running downgrade 0003_entry_key -> 0002_entry_date`，`current` 变回 `0002_entry_date`，
+实测：`Running upgrade  -> 0001_init`、`0001_init -> 0002_entry_date`、`0002_entry_date -> 0003_entry_key`、
+`0003_entry_key -> 0004_outbox_status`，`current` 为 `0004_outbox_status (head)`；
+一次回滚打印 `Running downgrade 0004_outbox_status -> 0003_entry_key`，`current` 变回 `0003_entry_key`，
 两条命令退出码均为 0。日志：`docs/checks/alembic-upgrade.log`、`docs/checks/alembic-downgrade.log`。
 
 0002 把 `entry_date` 回填为 `digest_date`、把 `approved_date` 回填为所属汇总的 `entry_date`，再收紧为非空并建索引；
 0003 把唯一键从 `(org_id, manager_id, digest_date)` 换成 `(org_id, manager_id, entry_date)`（SQLite 用
 `batch_alter_table(recreate="always")` 重建表，PG 上是普通的 drop/add constraint）。历史数据升级后同样可追溯
-（升级前的存量行缺少真实审批时刻时只能按投递日近似，见第 11 节）。
+（升级前的存量行缺少真实审批时刻时只能按投递日近似，见第 11 节）。0004 给 `notification_outbox` 加
+`status`/`attempts`/`last_error` 三列（历史行按 `sent`/`1`/空回填）并建 `status` 索引，回滚即删列删索引。
 
 ## 8. 对接点（依赖桩说明）
 
@@ -351,7 +414,7 @@ python -m alembic current
 | 对接点 | 现状 | 正式接入方式 |
 | --- | --- | --- |
 | 登录身份 | 读 `X-Staff-Id` + `X-Staff-Signature` + `X-Gateway-Timestamp` | **生产必须配置 `INTEL_GATEWAY_SECRET`**，由平台统一登录网关按 `HMAC-SHA256(secret, staff_id + 换行 + timestamp)` 签发；未配置密钥时本服务只做本地演示放行，不能上生产 |
-| 员工站内通知 | `StubInAppNotifier`：只写 `notification_outbox` | 配置 `INTEL_NOTIFY_ENDPOINT`（必须 `https://`）后自动切换 `HttpInAppNotifier`，POST `{"recipient_id","type":"intel_alert","title","body","deep_link","alert_id"}`，返回 `{"message_id"}`；适配器只允许 HTTPS 且拒绝跳转到明文 |
+| 员工站内通知 | `StubInAppNotifier`：只写 `notification_outbox`，**仅用于测试与本地演示**（计数在进程内存，重启即丢，也不能补发） | 生产必须配置 `INTEL_NOTIFY_ENDPOINT`（必须 `https://`）切成 `HttpInAppNotifier`，否则 `INTEL_ENV=production` 时启动即报错；POST `{"recipient_id","type":"intel_alert","title","body","deep_link","alert_id"}`，返回 `{"message_id"}`；适配器只允许 HTTPS 且拒绝跳转到明文 |
 | 账号与会员主数据 | `staff` 表是最小投影（`role`、`account_type`） | 由平台账号中心同步，`account_type` 区分 employee/member |
 | 情报条目与匹配分 | 本服务消费 `intel_items` / `intel_matches` | 上游采集与打分工单写入同库同表；本服务只读匹配分与状态 |
 | 定时投递 | `POST /api/intel/dispatch` 或 `scripts/dispatch_tick.py` | 平台调度器每分钟触发；也可换成 crontab 每分钟执行脚本 |
@@ -366,7 +429,7 @@ python -m alembic current
 | `intel_matches` | 条目 × 经理匹配分与状态 | 唯一 `(org_id, intel_item_id, manager_id)` |
 | `intel_alerts` | 汇总提醒 | 唯一 `(org_id, manager_id, entry_date)`（审批日是合并键）；`entry_date`（审批日）与 `digest_date`（投递日）均有索引 |
 | `intel_alert_items` | 提醒明细（含紧急标记） | 唯一 `(org_id, manager_id, intel_item_id)` 去重落库；`approved_date` 非空 + 索引 |
-| `notification_outbox` | 站内通知投递台账 | 记录收件人账号类型与 `alert_id`，同一条提醒二次投递会新增一行 |
+| `notification_outbox` | 站内通知投递台账 | 记录收件人账号类型与 `alert_id`；`status`（pending/sent/failed）+ `attempts` + `last_error` 支撑重试，同一条提醒二次投递会新增一行 |
 
 所有业务表含 `id(UUID)`、`org_id`、`site_id`、`created_at`、`created_by`、`updated_at`、`deleted_at`；
 本单无金额字段，若后续扩展计费一律以整数分存储。
@@ -375,12 +438,12 @@ python -m alembic current
 
 | 文件 | 内容 |
 | --- | --- |
-| `docs/checks/pytest.log` | `python -m pytest -q` 的输出（32 个通过点，退出码 0） |
-| `docs/checks/pytest-verbose.log` | 逐用例名称与末行 `32 passed`，便于对照 AC |
+| `docs/checks/pytest.log` | `python -m pytest -q` 的输出（43 个通过点，退出码 0） |
+| `docs/checks/pytest-verbose.log` | 逐用例名称与末行 `43 passed`，便于对照 AC |
 | `docs/checks/ac-checks.log` | 6 条验收判据的期望值与实测值 |
 | `docs/checks/api-smoke.log` | 接口层端到端输出（含已读后补发、跨审批日拆分） |
-| `docs/checks/alembic-upgrade.log` | 迁移升级输出（0001 → 0002 → 0003） |
-| `docs/checks/alembic-downgrade.log` | 迁移回滚输出（0003 → 0002） |
+| `docs/checks/alembic-upgrade.log` | 迁移升级输出（0001 → 0002 → 0003 → 0004） |
+| `docs/checks/alembic-downgrade.log` | 迁移回滚输出（0004 → 0003） |
 
 日志为命令的原始输出（首行命令、次行退出码），唯一改动是把本机绝对路径替换成 `<repo>`，其余未修饰。
 
@@ -395,9 +458,14 @@ python -m alembic current
 - 历史数据升级（0002 迁移）时若缺少真实审批时刻，`entry_date` 退回 `digest_date`、`approved_date` 退回汇总的 `entry_date`，
   仅对升级前的存量行近似；升级后新写入的行都取真实 `approved_at`。
 - 紧急判定按日历天数差（`deadline - digest_date`），不含具体时分；已过期条目仍标记紧急并展示。
-- 并发审批同一经理同一天时，依赖数据库唯一键兜底；触发唯一键冲突时调用方需重试一次（生产建议加 Redis 锁）。
+- 并发保护在 PostgreSQL 上靠 `FOR UPDATE` / `FOR UPDATE SKIP LOCKED` 与唯一键；SQLite（单元测试与本地演示）
+  不支持行锁，会退化为普通查询，只靠唯一键 + SAVEPOINT 降级合并兜底，因此本地并发测试验证的是降级路径而不是真实行锁。
+  多实例部署建议再叠加 Redis 分布式锁（当前未引入 Redis，避免增加运行依赖）。
 - 接口未实现分页（当前会员经理单日提醒量级小）；数据量增长后给 `GET /api/intel/alerts` 加 `limit/offset`。
 - `INTEL_ALLOW_INSECURE_NOTIFY=1` 只用于本机演示；生产环境不要开启，且必须把 `INTEL_NOTIFY_ENDPOINT` 配成 `https://`。
+- 重试器按 `attempts < INTEL 默认 3` 重试（`--max-attempts` 可调）；超过上限的记录保留 `failed` 状态与
+  `last_error`，需要人工核查，不会无限重试。
+- 内存桩的 `self.calls` 只用于测试断言，不代表持久化投递记录；生产判断是否送达一律看 `notification_outbox`。
 
 ## 12. 数据与保密
 

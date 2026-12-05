@@ -14,11 +14,13 @@
 
 from __future__ import annotations
 
+import urllib.error
 import uuid
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta, timezone
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.config import Settings
@@ -72,6 +74,7 @@ class DispatchResult:
     delivered: int = 0
     refused: int = 0
     not_due: int = 0
+    failed: int = 0
     alert_ids: list[str] = field(default_factory=list)
 
     def as_dict(self) -> dict:
@@ -80,6 +83,7 @@ class DispatchResult:
             "delivered": self.delivered,
             "refused": self.refused,
             "not_due": self.not_due,
+            "failed": self.failed,
             "alert_ids": self.alert_ids,
         }
 
@@ -185,6 +189,85 @@ def refresh_digest(session: Session, alert: IntelAlert) -> IntelAlert:
     return alert
 
 
+def _dialect_name(session: Session) -> str:
+    """取当前会话的数据库方言名；取不到时按「不支持行锁」处理。"""
+
+    try:
+        bind = session.get_bind()
+    except Exception:  # noqa: BLE001 - 测试里可能传入轻量假会话
+        return ""
+    return getattr(getattr(bind, "dialect", None), "name", "") or ""
+
+
+def build_alert_select(
+    org_id: uuid.UUID, manager_id: uuid.UUID, entry_date: date
+):
+    """按 (org, 经理, 审批日) 查汇总提醒的 SELECT，供加锁与单元测试复用。"""
+
+    return select(IntelAlert).where(
+        IntelAlert.org_id == org_id,
+        IntelAlert.manager_id == manager_id,
+        IntelAlert.entry_date == entry_date,
+        IntelAlert.deleted_at.is_(None),
+    )
+
+
+def with_row_lock(stmt, session: Session, skip_locked: bool = False):
+    """仅 PostgreSQL 加行锁；SQLite 不支持 FOR UPDATE，退化为普通查询。
+
+    并发保护第 2 层：审批路径对 (org, 经理, 审批日) 这一行加 FOR UPDATE，
+    投递路径加 FOR UPDATE SKIP LOCKED，避免两个事务同时改同一条汇总。
+    SQLite 下由唯一约束 + 应用层去重兜底（单元测试与本地演示使用）。
+    """
+
+    if _dialect_name(session) == "postgresql":
+        return stmt.with_for_update(skip_locked=skip_locked)
+    return stmt
+
+
+def _insert_alert(
+    session: Session,
+    org_id: uuid.UUID,
+    site_id: uuid.UUID | None,
+    manager: Staff,
+    scheduled_at: datetime,
+    digest_date: date,
+    entry_date: date,
+) -> IntelAlert | None:
+    """尝试插入新汇总；撞唯一键（并发下对手先建并提交）返回 None 由调用方合并。
+
+    插入放在 SAVEPOINT 里：冲突只回滚这一次插入，不影响同一事务里已经处理好的
+    其它经理的提醒（整体 session.rollback() 会丢掉前面的工作）。
+    """
+
+    alert = IntelAlert(
+        org_id=org_id,
+        site_id=site_id,
+        manager_id=manager.id,
+        entry_date=entry_date,
+        digest_date=digest_date,
+        scheduled_at=as_utc(scheduled_at),
+        status=ALERT_STATUS_PENDING,
+        revision=1,
+    )
+    try:
+        with session.begin_nested():
+            session.add(alert)
+            session.flush()
+    except IntegrityError:
+        return None
+    return alert
+
+
+def _merge_into(
+    alert: IntelAlert, scheduled_at: datetime, digest_date: date
+) -> tuple[IntelAlert, bool]:
+    if as_utc(scheduled_at) > as_utc(alert.scheduled_at):
+        alert.scheduled_at = as_utc(scheduled_at)
+        alert.digest_date = digest_date
+    return alert, False
+
+
 def get_or_create_alert(
     session: Session,
     org_id: uuid.UUID,
@@ -201,34 +284,31 @@ def get_or_create_alert(
     合并（否则会把前一天的提醒提前到早上发出）。digest_date 只表示投递日。
     同一审批日内若两批的计划投递时刻不同，取较晚的一个，避免后一批按 18:00 规则
     顺延时被先前的「立即投递」覆盖。
+
+    并发保护共四层：
+    1. 数据库唯一键 (org_id, manager_id, entry_date)；
+    2. PostgreSQL 下 SELECT ... FOR UPDATE 锁住该行；
+    3. 并发插入撞唯一键时捕获 IntegrityError，回滚 SAVEPOINT 后重新加锁读取并合并；
+    4. 投递侧 FOR UPDATE SKIP LOCKED + 状态机，避免两个 worker 重复发送同一条。
     """
 
-    alert = session.scalars(
-        select(IntelAlert).where(
-            IntelAlert.org_id == org_id,
-            IntelAlert.manager_id == manager.id,
-            IntelAlert.entry_date == entry_date,
-            IntelAlert.deleted_at.is_(None),
-        )
-    ).first()
+    stmt = with_row_lock(build_alert_select(org_id, manager.id, entry_date), session)
+    alert = session.scalars(stmt).first()
+    if alert is not None:
+        return _merge_into(alert, scheduled_at, digest_date)
+
+    created = _insert_alert(
+        session, org_id, site_id, manager, scheduled_at, digest_date, entry_date
+    )
+    if created is not None:
+        return created, True
+
+    # 并发对手已提交同一 (org, 经理, 审批日)：重新加锁读取，退化为合并而不是 500。
+    stmt = with_row_lock(build_alert_select(org_id, manager.id, entry_date), session)
+    alert = session.scalars(stmt).first()
     if alert is None:
-        alert = IntelAlert(
-            org_id=org_id,
-            site_id=site_id,
-            manager_id=manager.id,
-            entry_date=entry_date,
-            digest_date=digest_date,
-            scheduled_at=as_utc(scheduled_at),
-            status=ALERT_STATUS_PENDING,
-            revision=1,
-        )
-        session.add(alert)
-        session.flush()
-        return alert, True
-    if as_utc(scheduled_at) > as_utc(alert.scheduled_at):
-        alert.scheduled_at = as_utc(scheduled_at)
-        alert.digest_date = digest_date
-    return alert, False
+        raise RuntimeError("汇总提醒并发创建失败：唯一键冲突后未读取到既有记录")
+    return _merge_into(alert, scheduled_at, digest_date)
 
 
 def _reopen_if_delivered(alert: IntelAlert, clock: Clock) -> bool:
@@ -332,8 +412,15 @@ def generate_alerts_for_item(
             is_urgent=is_urgent(item, digest_date, settings),
             matched_score=match.score,
         )
-        session.add(link)
-        session.flush()
+        try:
+            # 同样用 SAVEPOINT：并发下同一条目被两次审批时，唯一键冲突只跳过本条，
+            # 不会把整个事务（其它经理的提醒）一起回滚掉。
+            with session.begin_nested():
+                session.add(link)
+                session.flush()
+        except IntegrityError:
+            result.duplicate_skipped += 1
+            continue
 
         if created:
             result.created_alerts += 1
@@ -358,12 +445,14 @@ def dispatch_due_alerts(
 
     now = as_utc(clock.now())
     result = DispatchResult()
-    pending = session.scalars(
-        select(IntelAlert).where(
-            IntelAlert.status == ALERT_STATUS_PENDING,
-            IntelAlert.deleted_at.is_(None),
-        )
-    ).all()
+    stmt = select(IntelAlert).where(
+        IntelAlert.status == ALERT_STATUS_PENDING,
+        IntelAlert.deleted_at.is_(None),
+    )
+    # 并发保护：两个 worker 同时 tick 时，PostgreSQL 用 FOR UPDATE SKIP LOCKED
+    # 各取各的行，同一条提醒不会被两个进程重复投递；SQLite 退化为普通查询。
+    stmt = with_row_lock(stmt, session, skip_locked=True)
+    pending = session.scalars(stmt).all()
 
     for alert in pending:
         result.scanned += 1
@@ -375,6 +464,11 @@ def dispatch_due_alerts(
             notifier.send(session, manager, alert)
         except NonEmployeeRecipient:
             result.refused += 1
+            continue
+        except (urllib.error.URLError, OSError, ValueError):
+            # 发件箱已置 failed 并写入 last_error；提醒保持 pending，下一轮 tick 或
+            # scripts/retry_outbox.py 会重试，不会静默丢提醒。
+            result.failed += 1
             continue
         alert.sent_at = now
         alert.status = ALERT_STATUS_SENT

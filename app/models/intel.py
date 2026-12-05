@@ -43,6 +43,11 @@ ALERT_STATUS_PENDING = "pending"
 ALERT_STATUS_SENT = "sent"
 ALERT_STATUS_READ = "read"
 
+OUTBOX_PENDING = "pending"
+OUTBOX_SENT = "sent"
+OUTBOX_FAILED = "failed"
+OUTBOX_RETRYABLE = (OUTBOX_PENDING, OUTBOX_FAILED)
+
 
 class Staff(OrgScopedMixin, Base):
     """员工与会员账号。account_type 决定某账号是否允许接收员工提醒。"""
@@ -164,3 +169,11 @@ class NotificationOutbox(OrgScopedMixin, Base):
         DateTime(timezone=True), nullable=False, default=utcnow
     )
     message_ref: Mapped[str] = mapped_column(String(64), nullable=False, default="")
+    # 投递状态机：pending 待发送 / sent 已送达 / failed 送出失败（可重试）。
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=OUTBOX_SENT, index=True
+    )
+    # 已尝试次数（每次失败 +1），重试器超过上限后放弃并保留 failed 供人工核查。
+    attempts: Mapped[int] = mapped_column(Integer, nullable=False, default=1)
+    # 最近一次失败原因摘要（最多 255 字符），成功发送时清空。
+    last_error: Mapped[str] = mapped_column(String(255), nullable=False, default="")

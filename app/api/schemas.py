@@ -84,6 +84,7 @@ class DispatchOut(BaseModel):
     delivered: int
     refused: int
     not_due: int
+    failed: int = 0
     alert_ids: list[str]
 
 
