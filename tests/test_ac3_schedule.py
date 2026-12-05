@@ -1,0 +1,111 @@
+"""AC3：18:00 之后审批通过产生的提醒在次日 09:00 发出（时间模拟）。"""
+
+from __future__ import annotations
+
+from datetime import date, datetime, timedelta, timezone
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models.intel import IntelAlert, IntelItem, Staff
+from app.services import alerting
+from tests.conftest import make_item, shanghai
+
+SHANGHAI = timezone(timedelta(hours=8))
+
+
+def _approve(session, item_id, actor_id, clock, settings):
+    item = session.get(IntelItem, item_id)
+    actor = session.get(Staff, actor_id)
+    return alerting.approve_item(session, item, actor, clock, settings)
+
+
+def test_after_18_scheduled_next_morning(engine, clock, settings, seed):
+    manager = seed["manager_a"]
+    item_id, _ = make_item(engine, [(manager, 94)], title="19:30 审批的条目")
+
+    clock.set(shanghai(2026, 12, 5, 19, 30))
+    with Session(engine) as session:
+        result = _approve(session, item_id, seed["editor"], clock, settings)
+        session.commit()
+        assert result.created_alerts == 1
+
+        alert = session.scalars(select(IntelAlert)).one()
+        assert alert.digest_date == date(2026, 12, 6), "投递日顺延到次日"
+        assert alert.scheduled_at.replace(tzinfo=timezone.utc).astimezone(SHANGHAI) == datetime(
+            2026, 12, 6, 9, 0, tzinfo=SHANGHAI
+        )
+        assert alert.status == "pending"
+
+
+def test_dispatch_waits_until_next_day_0900(engine, clock, settings, seed, notifier):
+    manager = seed["manager_a"]
+    item_id, _ = make_item(engine, [(manager, 94)], title="跨日投递条目")
+
+    clock.set(shanghai(2026, 12, 5, 19, 30))
+    with Session(engine) as session:
+        _approve(session, item_id, seed["editor"], clock, settings)
+        session.commit()
+
+        clock.set(shanghai(2026, 12, 5, 20, 0))
+        early = alerting.dispatch_due_alerts(session, clock, settings, notifier)
+        session.commit()
+        assert early.delivered == 0
+        assert early.not_due == 1
+        assert notifier.calls == []
+
+        clock.set(shanghai(2026, 12, 6, 8, 59))
+        still_early = alerting.dispatch_due_alerts(session, clock, settings, notifier)
+        session.commit()
+        assert still_early.delivered == 0
+
+        clock.set(shanghai(2026, 12, 6, 9, 0))
+        on_time = alerting.dispatch_due_alerts(session, clock, settings, notifier)
+        session.commit()
+        assert on_time.delivered == 1
+        assert len(notifier.calls) == 1
+        alert = session.scalars(select(IntelAlert)).one()
+        assert alert.status == "sent"
+        assert alert.sent_at is not None
+
+
+def test_boundary_1759_same_day_and_1800_next_day(engine, clock, settings, seed):
+    manager = seed["manager_a"]
+
+    early_item, _ = make_item(engine, [(manager, 90)], title="17:59 审批")
+    clock.set(shanghai(2026, 12, 5, 17, 59))
+    with Session(engine) as session:
+        _approve(session, early_item, seed["editor"], clock, settings)
+        session.commit()
+        alert = session.scalars(
+            select(IntelAlert).where(IntelAlert.title.like("%2026-12-05%"))
+        ).first()
+        assert alert is not None
+        assert alert.digest_date == date(2026, 12, 5)
+
+    late_item, _ = make_item(engine, [(manager, 90)], title="18:00 审批")
+    clock.set(shanghai(2026, 12, 5, 18, 0))
+    with Session(engine) as session:
+        _approve(session, late_item, seed["editor"], clock, settings)
+        session.commit()
+        alerts = session.scalars(
+            select(IntelAlert).order_by(IntelAlert.digest_date)
+        ).all()
+        assert len(alerts) == 2
+        assert alerts[1].digest_date == date(2026, 12, 6)
+
+
+def test_pending_alert_not_readable_as_read_before_sent(client, seed, engine, clock, settings):
+    manager = seed["manager_a"]
+    item_id, _ = make_item(engine, [(manager, 90)], title="未发出提醒")
+    clock.set(shanghai(2026, 12, 5, 19, 0))
+    with Session(engine) as session:
+        _approve(session, item_id, seed["editor"], clock, settings)
+        session.commit()
+        alert_id = str(session.scalars(select(IntelAlert)).one().id)
+
+    response = client.post(
+        "/api/intel/alerts/" + alert_id + "/read",
+        headers={"X-Staff-Id": str(manager)},
+    )
+    assert response.status_code == 409

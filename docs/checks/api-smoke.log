@@ -1,0 +1,74 @@
+命令: python scripts/api_smoke.py
+退出码: 0
+
+{
+  "steps": [
+    {
+      "step": "create_items",
+      "status": 201,
+      "count": 3
+    },
+    {
+      "step": "approve_items",
+      "last_review": {
+        "item_id": "c8342245-9058-4c04-a865-400fff4b66a6",
+        "created_alerts": 0,
+        "merged_items": 1,
+        "duplicate_skipped": 0,
+        "low_relevance_skipped": 0,
+        "non_employee_skipped": 0,
+        "alert_ids": [
+          "fb0d1e21-f447-42ec-a904-2ffb55d0c7f6"
+        ],
+        "manager_ids": [
+          "755f29c6-d646-4a43-bc90-e0fcb79c746c"
+        ]
+      }
+    },
+    {
+      "step": "dispatch",
+      "result": {
+        "scanned": 1,
+        "delivered": 1,
+        "refused": 0,
+        "not_due": 0,
+        "alert_ids": [
+          "fb0d1e21-f447-42ec-a904-2ffb55d0c7f6"
+        ]
+      }
+    },
+    {
+      "step": "manager_list_sent",
+      "status": 200,
+      "total": 1,
+      "item_count": 3,
+      "urgent_count": 1,
+      "status_field": "sent",
+      "title": "情报简报 2026-12-05｜3 条政策提醒"
+    },
+    {
+      "step": "mark_read",
+      "status": "read"
+    },
+    {
+      "step": "filter_read",
+      "total": 1
+    },
+    {
+      "step": "other_manager_total",
+      "total": 0
+    },
+    {
+      "step": "member_access",
+      "status_code": 403
+    }
+  ],
+  "notifications": [
+    {
+      "recipient_id": "755f29c6-d646-4a43-bc90-e0fcb79c746c",
+      "recipient_account_type": "employee",
+      "alert_id": "fb0d1e21-f447-42ec-a904-2ffb55d0c7f6",
+      "message_ref": "stub-64ac6ca7beeb"
+    }
+  ]
+}
