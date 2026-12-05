@@ -37,6 +37,7 @@ class ItemOut(BaseModel):
 
 class AlertItemOut(BaseModel):
     intel_item_id: uuid.UUID
+    approved_date: date
     title: str
     company_name: str
     deadline: date | None
@@ -47,6 +48,7 @@ class AlertItemOut(BaseModel):
 
 class AlertOut(BaseModel):
     id: uuid.UUID
+    entry_date: date
     digest_date: date
     scheduled_at: datetime
     sent_at: datetime | None

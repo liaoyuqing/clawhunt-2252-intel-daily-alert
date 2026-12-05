@@ -5,7 +5,8 @@
 2. 调度投递 -> 站内通知接口桩落发件箱；
 3. 会员经理 GET /api/intel/alerts?status=sent 只看到本人 1 条；
 4. 标记已读 -> status=read；
-5. 另一个会员经理查询为空；会员账号访问 403。
+5. 已读汇总追加第 4 条 -> revision=2、status=pending、再次投递同一条提醒；
+6. 另一个会员经理查询为空；会员账号访问 403。
 
 用法：python scripts/api_smoke.py
 """
@@ -115,6 +116,9 @@ def main() -> int:
         assert payload["total"] == 1, payload
         assert payload["items"][0]["item_count"] == 3
         alert = payload["items"][0]
+        assert alert["entry_date"] == "2026-12-05", alert
+        assert alert["digest_date"] == "2026-12-05", alert
+        assert alert["items"][0]["approved_date"] == "2026-12-05", alert["items"][0]
         steps.append(
             {
                 "step": "manager_list_sent",
@@ -123,6 +127,9 @@ def main() -> int:
                 "item_count": alert["item_count"],
                 "urgent_count": alert["urgent_count"],
                 "status_field": alert["status"],
+                "entry_date": alert["entry_date"],
+                "digest_date": alert["digest_date"],
+                "item_approved_date": alert["items"][0]["approved_date"],
                 "title": alert["title"],
             }
         )
@@ -133,6 +140,41 @@ def main() -> int:
 
         after = client.get("/api/intel/alerts?status=read", headers=manager_headers)
         steps.append({"step": "filter_read", "total": after.json()["total"]})
+
+        late = client.post(
+            "/api/intel/items",
+            headers=editor_headers,
+            json={
+                "title": "已读后追加的政策条目",
+                "company_name": "示例企业3",
+                "deadline": "2026-12-30",
+                "source_url": "https://intel.example.test/policy/smoke-3",
+                "score": 93,
+                "matches": [{"manager_id": str(manager_id), "score": 93, "status": "confirmed"}],
+            },
+        )
+        assert late.status_code == 201, late.text
+        approved = client.post(
+            "/api/intel/items/" + late.json()["id"] + "/approve", headers=editor_headers
+        )
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["merged_items"] == 1, approved.text
+        reopened = client.get("/api/intel/alerts?status=pending", headers=manager_headers).json()
+        assert reopened["total"] == 1, reopened
+        assert reopened["items"][0]["revision"] == 2, reopened
+        assert reopened["items"][0]["item_count"] == 4, reopened
+        merged_dispatch = client.post("/api/intel/dispatch", headers=editor_headers)
+        assert merged_dispatch.status_code == 200, merged_dispatch.text
+        assert merged_dispatch.json()["delivered"] == 1, merged_dispatch.text
+        steps.append(
+            {
+                "step": "merge_after_read",
+                "revision": reopened["items"][0]["revision"],
+                "item_count": reopened["items"][0]["item_count"],
+                "delivered": merged_dispatch.json()["delivered"],
+                "notification_count": len(notifier.calls),
+            }
+        )
 
         others = client.get("/api/intel/alerts", headers=other_headers)
         steps.append({"step": "other_manager_total", "total": others.json()["total"]})

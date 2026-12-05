@@ -5,7 +5,9 @@
 2. 同一经理同一投递日的多条提醒合并为一条汇总（列出条目标题、相关企业、截止日期、原文链接）；
 3. 截止日期在 3 天内的条目标记【紧急】；
 4. 同一条目对同一经理只提醒一次（intel_alert_items 上 (org_id, manager_id, intel_item_id) 唯一）；
-5. 18:00 及以后审批通过产生提醒的投递时间顺延到次日 09:00；
+5. 18:00 及以后审批通过产生提醒的投递时间顺延到次日 09:00；审批日不丢：
+   IntelAlert.entry_date 与 IntelAlertItem.approved_date 记录条目归属审批日，
+   digest_date 只表示投递日；
 6. 投递只走员工站内通知，收件人必须是员工账号。
 """
 
@@ -100,6 +102,12 @@ def digest_date_of(scheduled_at: datetime, settings: Settings) -> date:
     return as_utc(scheduled_at).astimezone(settings.tz).date()
 
 
+def local_date_of(moment: datetime, settings: Settings) -> date:
+    """取某个时刻在业务时区（默认 Asia/Shanghai）下的本地日期。"""
+
+    return as_utc(moment).astimezone(settings.tz).date()
+
+
 def is_urgent(item: IntelItem, digest_date: date, settings: Settings) -> bool:
     """截止日期在 3 天内（含今天与已过期）标记紧急。"""
 
@@ -113,10 +121,13 @@ def render_digest(alert: IntelAlert, rows: list[tuple[IntelAlertItem, IntelItem]
 
     urgent_count = sum(1 for link, _ in rows if link.is_urgent)
     title = "情报简报 " + alert.digest_date.isoformat() + "｜" + str(len(rows)) + " 条政策提醒"
+    entry_date = alert.entry_date.isoformat() if alert.entry_date else alert.digest_date.isoformat()
     lines = [
         "【情报简报】"
         + alert.digest_date.isoformat()
-        + " 高相关度政策提醒（共 "
+        + " 高相关度政策提醒（审批日 "
+        + entry_date
+        + "，共 "
         + str(len(rows))
         + " 条，其中紧急 "
         + str(urgent_count)
@@ -180,8 +191,12 @@ def get_or_create_alert(
     manager: Staff,
     scheduled_at: datetime,
     digest_date: date,
+    entry_date: date,
 ) -> tuple[IntelAlert, bool]:
-    """按 (org, 经理, 投递日) 取汇总提醒；不存在则创建。同日多条目因此合并为一条。"""
+    """按 (org, 经理, 投递日) 取汇总提醒；不存在则创建。同日多条目因此合并为一条。
+
+    entry_date 是本批条目的归属审批日；多批合并时保留最早的那一个（口径见 README）。
+    """
 
     alert = session.scalars(
         select(IntelAlert).where(
@@ -196,6 +211,7 @@ def get_or_create_alert(
             org_id=org_id,
             site_id=site_id,
             manager_id=manager.id,
+            entry_date=entry_date,
             digest_date=digest_date,
             scheduled_at=as_utc(scheduled_at),
             status=ALERT_STATUS_PENDING,
@@ -204,18 +220,29 @@ def get_or_create_alert(
         session.add(alert)
         session.flush()
         return alert, True
+    if alert.entry_date is None or entry_date < alert.entry_date:
+        alert.entry_date = entry_date
     if as_utc(scheduled_at) < as_utc(alert.scheduled_at):
         alert.scheduled_at = as_utc(scheduled_at)
     return alert, False
 
 
-def _reopen_if_delivered(alert: IntelAlert) -> None:
-    """已发出的汇总又追加了新条目时，重置为待发并升版，保证新内容会被再次投递。"""
+def _reopen_if_delivered(alert: IntelAlert, clock: Clock) -> bool:
+    """已发出的汇总又追加了新条目时，重置为待发并立即补发（同一 alert_id 二次投递）。
+
+    * 正文与计数由调用方随后的 refresh_digest 重渲染；
+    * revision + 1 记录「同一投递日内再次投递」；
+    * scheduled_at 置为当前时刻，调度器下一轮立即补发，不会被原来的投递时间挡住。
+    """
 
     if alert.sent_at is not None or alert.status in (ALERT_STATUS_SENT, ALERT_STATUS_READ):
         alert.status = ALERT_STATUS_PENDING
         alert.sent_at = None
+        alert.read_at = None
         alert.revision = alert.revision + 1
+        alert.scheduled_at = as_utc(clock.now())
+        return True
+    return False
 
 
 def approve_item(
@@ -231,11 +258,11 @@ def approve_item(
         item.status = ITEM_STATUS_APPROVED
         item.approved_at = as_utc(clock.now())
         item.approved_by = actor.id
-    return generate_alerts_for_item(session, item, settings)
+    return generate_alerts_for_item(session, item, settings, clock)
 
 
 def generate_alerts_for_item(
-    session: Session, item: IntelItem, settings: Settings
+    session: Session, item: IntelItem, settings: Settings, clock: Clock
 ) -> GenerationResult:
     result = GenerationResult(item_id=str(item.id))
     if item.approved_at is None:
@@ -243,6 +270,7 @@ def generate_alerts_for_item(
 
     scheduled_at = plan_schedule(item.approved_at, settings)
     digest_date = digest_date_of(scheduled_at, settings)
+    approved_date = local_date_of(item.approved_at, settings)
 
     matches = session.scalars(
         select(IntelMatch).where(
@@ -282,7 +310,13 @@ def generate_alerts_for_item(
             continue
 
         alert, created = get_or_create_alert(
-            session, item.org_id, item.site_id, manager, scheduled_at, digest_date
+            session,
+            item.org_id,
+            item.site_id,
+            manager,
+            scheduled_at,
+            digest_date,
+            approved_date,
         )
         link = IntelAlertItem(
             org_id=item.org_id,
@@ -290,6 +324,7 @@ def generate_alerts_for_item(
             alert_id=alert.id,
             intel_item_id=item.id,
             manager_id=manager.id,
+            approved_date=approved_date,
             is_urgent=is_urgent(item, digest_date, settings),
             matched_score=match.score,
         )
@@ -300,7 +335,7 @@ def generate_alerts_for_item(
             result.created_alerts += 1
         else:
             result.merged_items += 1
-            _reopen_if_delivered(alert)
+            _reopen_if_delivered(alert, clock)
 
         refresh_digest(session, alert)
         if str(alert.id) not in result.alert_ids:

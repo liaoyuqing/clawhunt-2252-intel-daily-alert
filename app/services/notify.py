@@ -2,7 +2,8 @@
 
 平台尚未提供正式的员工通知端点，这里用接口桩先行：
 * StubInAppNotifier 只把投递记录写进 notification_outbox 表，不触达任何外部系统；
-* HttpInAppNotifier 是生产对接适配器，端点由 INTEL_NOTIFY_ENDPOINT 注入，只用标准库 urllib。
+* HttpInAppNotifier 是生产对接适配器，端点由 INTEL_NOTIFY_ENDPOINT 注入，只用标准库 urllib；
+  端点必须是 https://，跟随重定向时也只允许 https（防止降级到明文泄露提醒内容）。
 
 两者都强制校验收件人必须是员工账号（account_type=employee），会员账号直接抛
 NonEmployeeRecipient，不会被静默投递。
@@ -24,6 +25,17 @@ from app.models.intel import EMPLOYEE, IntelAlert, NotificationOutbox, Staff
 
 CHANNEL_STUB = "in_app_stub"
 CHANNEL_HTTP = "in_app_http"
+
+
+class _HttpsOnlyRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """只跟随 https 重定向：任何降级到 http 的跳转都直接拒绝。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        if not newurl.lower().startswith("https://"):
+            raise urllib.error.URLError(
+                "拒绝跟随非 HTTPS 重定向（可能泄露提醒内容）：" + newurl
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def build_alert_payload(alert: IntelAlert) -> dict:
@@ -124,10 +136,24 @@ class HttpInAppNotifier(_OutboxMixin):
 
     channel = CHANNEL_HTTP
 
-    def __init__(self, endpoint: str, clock=None, timeout: float = 5.0) -> None:
+    def __init__(
+        self,
+        endpoint: str,
+        clock=None,
+        timeout: float = 5.0,
+        allow_insecure: bool = False,
+        opener=None,
+    ) -> None:
+        if not endpoint.lower().startswith("https://") and not allow_insecure:
+            raise ValueError(
+                "站内通知端点必须是 https://（仅本机演示可设置 INTEL_ALLOW_INSECURE_NOTIFY=1 放行 http）："
+                + endpoint
+            )
         self.endpoint = endpoint
         self.clock = clock
         self.timeout = timeout
+        self.allow_insecure = allow_insecure
+        self._opener = opener or urllib.request.build_opener(_HttpsOnlyRedirectHandler())
 
     def send(self, session: Session, recipient: Staff, alert: IntelAlert) -> str:
         recipient = self._guard(recipient)
@@ -142,7 +168,7 @@ class HttpInAppNotifier(_OutboxMixin):
             headers={"Content-Type": "application/json"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=self.timeout) as response:
+        with self._opener.open(request, timeout=self.timeout) as response:
             raw = response.read().decode("utf-8")
         message_ref = ""
         try:
@@ -156,5 +182,9 @@ class HttpInAppNotifier(_OutboxMixin):
 
 def build_notifier(settings, clock) -> InAppNotifier:
     if settings.notify_endpoint:
-        return HttpInAppNotifier(settings.notify_endpoint, clock=clock)
+        return HttpInAppNotifier(
+            settings.notify_endpoint,
+            clock=clock,
+            allow_insecure=getattr(settings, "allow_insecure_notify", False),
+        )
     return StubInAppNotifier(clock=clock)

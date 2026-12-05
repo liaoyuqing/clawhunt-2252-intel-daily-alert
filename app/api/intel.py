@@ -57,6 +57,7 @@ def _alert_out(session: Session, alert: IntelAlert) -> schemas.AlertOut:
     )
     return schemas.AlertOut(
         id=alert.id,
+        entry_date=alert.entry_date,
         digest_date=alert.digest_date,
         scheduled_at=as_utc(alert.scheduled_at),
         sent_at=as_utc(alert.sent_at) if alert.sent_at else None,
@@ -70,6 +71,7 @@ def _alert_out(session: Session, alert: IntelAlert) -> schemas.AlertOut:
         items=[
             schemas.AlertItemOut(
                 intel_item_id=item.id,
+                approved_date=link.approved_date,
                 title=item.title,
                 company_name=item.company_name,
                 deadline=item.deadline,

@@ -178,6 +178,42 @@ def check_ac1() -> tuple[str, str, str, str]:
     return ("AC1", "同一经理当天 3 条高相关条目只生成 1 条汇总提醒", expected, actual)
 
 
+def check_ac1b() -> tuple[str, str, str, str]:
+    """同一天汇总已发出后追加新条目：重渲染、升版、立即补发同一条提醒。"""
+
+    env = Env(at(10, 0))
+    first_id = env.add_item("上午条目", [(env.manager, 92)], deadline=date(2026, 12, 20))
+    env.approve(first_id)
+    env.dispatch()
+
+    env.clock.set(at(11, 0))
+    second_id = env.add_item("追加条目", [(env.manager, 88)], deadline=date(2026, 12, 20))
+    env.approve(second_id)
+    merged = env.alerts()[0]
+    merged_status = merged.status
+    merged_revision = merged.revision
+    merged_count = merged.item_count
+
+    second_dispatch = env.dispatch()
+    with Session(env.engine) as session:
+        outbox = list(session.scalars(select(NotificationOutbox)).all())
+    same_alert = len({str(record.alert_id) for record in outbox}) == 1
+    actual = (
+        "提醒条数=" + str(len(env.alerts()))
+        + "; 追加后状态=" + merged_status
+        + "; 版本=" + str(merged_revision)
+        + "; 汇总条目数=" + str(merged_count)
+        + "; 二次投递=" + str(second_dispatch.delivered)
+        + "; 投递记录数=" + str(len(outbox))
+        + "; 同一提醒=" + str(same_alert).lower()
+    )
+    expected = (
+        "提醒条数=1; 追加后状态=pending; 版本=2; 汇总条目数=2; "
+        "二次投递=1; 投递记录数=2; 同一提醒=true"
+    )
+    return ("AC1b", "当天汇总已发出后追加条目仍需再次投递同一提醒", expected, actual)
+
+
 def check_ac2() -> tuple[str, str, str, str]:
     env = Env(at(10, 0))
     item_id = env.add_item("重复触发条目", [(env.manager, 93)], deadline=date(2026, 12, 20))
@@ -210,17 +246,31 @@ def check_ac3() -> tuple[str, str, str, str]:
     before_nine = env.dispatch().delivered
     env.clock.set(at(9, 0, day=6))
     at_nine = env.dispatch().delivered
-    status = env.alerts()[0].status
+    final = env.alerts()[0]
+    with Session(env.engine) as session:
+        link = session.scalars(select(IntelAlertItem)).first()
 
     actual = (
-        "计划投递=" + scheduled_local.strftime("%Y-%m-%d %H:%M")
+        "审批日=" + final.entry_date.isoformat()
+        + "; 投递日=" + final.digest_date.isoformat()
+        + "; 明细审批日=" + link.approved_date.isoformat()
+        + "; 计划投递=" + scheduled_local.strftime("%Y-%m-%d %H:%M")
         + "; 当天20:00投递=" + str(same_night)
         + "; 次日08:59投递=" + str(before_nine)
         + "; 次日09:00投递=" + str(at_nine)
-        + "; 终态=" + status
+        + "; 终态=" + final.status
     )
-    expected = "计划投递=2026-12-06 09:00; 当天20:00投递=0; 次日08:59投递=0; 次日09:00投递=1; 终态=sent"
-    return ("AC3", "18:00 后审批产生的提醒在次日 09:00 发出（时间模拟）", expected, actual)
+    expected = (
+        "审批日=2026-12-05; 投递日=2026-12-06; 明细审批日=2026-12-05; "
+        "计划投递=2026-12-06 09:00; 当天20:00投递=0; 次日08:59投递=0; "
+        "次日09:00投递=1; 终态=sent"
+    )
+    return (
+        "AC3",
+        "18:00 后审批产生的提醒在次日 09:00 发出，审批日不丢（时间模拟）",
+        expected,
+        actual,
+    )
 
 
 def check_ac4() -> tuple[str, str, str, str]:
@@ -250,9 +300,10 @@ def check_ac4() -> tuple[str, str, str, str]:
     return ("AC4", "提醒接收人只有员工账号，不含会员账号", expected, actual)
 
 
-CHECKS = (check_ac1, check_ac2, check_ac3, check_ac4)
+CHECKS = (check_ac1, check_ac1b, check_ac2, check_ac3, check_ac4)
 EVIDENCE = {
     "AC1": "tests/test_ac1_digest_merge.py",
+    "AC1b": "tests/test_ac1b_merge_after_sent.py",
     "AC2": "tests/test_ac2_dedup.py",
     "AC3": "tests/test_ac3_schedule.py",
     "AC4": "tests/test_ac4_recipients.py",

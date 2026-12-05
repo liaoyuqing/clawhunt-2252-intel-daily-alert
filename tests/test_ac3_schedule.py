@@ -7,7 +7,7 @@ from datetime import date, datetime, timedelta, timezone
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models.intel import IntelAlert, IntelItem, Staff
+from app.models.intel import IntelAlert, IntelAlertItem, IntelItem, Staff
 from app.services import alerting
 from tests.conftest import make_item, shanghai
 
@@ -32,10 +32,14 @@ def test_after_18_scheduled_next_morning(engine, clock, settings, seed):
 
         alert = session.scalars(select(IntelAlert)).one()
         assert alert.digest_date == date(2026, 12, 6), "投递日顺延到次日"
+        assert alert.entry_date == date(2026, 12, 5), "审批日不丢：entry_date 仍是 12-05"
+        assert "审批日 2026-12-05" in alert.body
         assert alert.scheduled_at.replace(tzinfo=timezone.utc).astimezone(SHANGHAI) == datetime(
             2026, 12, 6, 9, 0, tzinfo=SHANGHAI
         )
         assert alert.status == "pending"
+        link = session.scalars(select(IntelAlertItem)).one()
+        assert link.approved_date == date(2026, 12, 5), "每条明细都记录自己的审批日"
 
 
 def test_dispatch_waits_until_next_day_0900(engine, clock, settings, seed, notifier):
@@ -93,6 +97,7 @@ def test_boundary_1759_same_day_and_1800_next_day(engine, clock, settings, seed)
         ).all()
         assert len(alerts) == 2
         assert alerts[1].digest_date == date(2026, 12, 6)
+        assert alerts[1].entry_date == date(2026, 12, 5)
 
 
 def test_pending_alert_not_readable_as_read_before_sent(client, seed, engine, clock, settings):

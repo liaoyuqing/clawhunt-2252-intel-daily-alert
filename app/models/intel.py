@@ -93,7 +93,12 @@ class IntelMatch(OrgScopedMixin, Base):
 
 
 class IntelAlert(OrgScopedMixin, Base):
-    """会员经理当日汇总提醒：同一经理同一投递日只有一条，多条条目合并进同一条汇总。"""
+    """会员经理汇总提醒：同一经理同一投递日只有一条，多条条目合并进同一条汇总。
+
+    entry_date 是这批条目的归属审批日（本地日期），digest_date 是投递日。
+    18:00 之后审批时两者相差一天（12-05 审批 → 12-06 09:00 投递），
+    审批日由 entry_date 与 intel_alert_items.approved_date 完整保留，不会错位。
+    """
 
     __tablename__ = "intel_alerts"
     __table_args__ = (
@@ -103,6 +108,7 @@ class IntelAlert(OrgScopedMixin, Base):
     manager_id: Mapped[uuid.UUID] = mapped_column(
         Uuid, ForeignKey("staff.id", ondelete="CASCADE"), nullable=False, index=True
     )
+    entry_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     digest_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     scheduled_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     sent_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
@@ -133,6 +139,7 @@ class IntelAlertItem(Base):
         Uuid, ForeignKey("intel_items.id", ondelete="CASCADE"), nullable=False, index=True
     )
     manager_id: Mapped[uuid.UUID] = mapped_column(Uuid, nullable=False, index=True)
+    approved_date: Mapped[date] = mapped_column(Date, nullable=False, index=True)
     is_urgent: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False)
     matched_score: Mapped[int] = mapped_column(Integer, nullable=False, default=0)
     created_at: Mapped[datetime] = mapped_column(

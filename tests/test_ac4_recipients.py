@@ -53,6 +53,7 @@ def test_notifier_refuses_member_recipient(engine, clock, seed):
         alert = IntelAlert(
             org_id=ORG_ID,
             manager_id=member.id,
+            entry_date=clock.now().date(),
             digest_date=clock.now().date(),
             scheduled_at=clock.now(),
             status="pending",

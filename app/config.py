@@ -15,6 +15,9 @@ DEFAULTS = {
     "INTEL_APPROVAL_CUTOFF_HOUR": "18",
     "INTEL_NOTIFY_ENDPOINT": "",
     "INTEL_AUTO_CREATE": "0",
+    "INTEL_GATEWAY_SECRET": "",
+    "INTEL_SIGNATURE_WINDOW_SECONDS": "300",
+    "INTEL_ALLOW_INSECURE_NOTIFY": "0",
 }
 
 
@@ -37,6 +40,12 @@ class Settings:
     approval_cutoff_hour: int
     notify_endpoint: str
     auto_create: bool
+    # 网关身份签名：为空表示仅本地演示（生产必须配置，见 README「对接点」）。
+    gateway_secret: str = ""
+    # 网关签名时间戳允许的偏差窗口（秒），默认 ±300。
+    signature_window_seconds: int = 300
+    # 是否允许通知端点使用 http（仅本机演示；生产必须为 https）。
+    allow_insecure_notify: bool = False
 
     @property
     def tz(self) -> ZoneInfo:
@@ -53,4 +62,7 @@ def load_settings() -> Settings:
         approval_cutoff_hour=int(env("INTEL_APPROVAL_CUTOFF_HOUR")),
         notify_endpoint=env("INTEL_NOTIFY_ENDPOINT"),
         auto_create=env("INTEL_AUTO_CREATE") == "1",
+        gateway_secret=env("INTEL_GATEWAY_SECRET"),
+        signature_window_seconds=int(env("INTEL_SIGNATURE_WINDOW_SECONDS")),
+        allow_insecure_notify=env("INTEL_ALLOW_INSECURE_NOTIFY") == "1",
     )

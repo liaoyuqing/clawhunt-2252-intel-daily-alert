@@ -1,0 +1,6 @@
+命令: INTEL_DATABASE_URL=sqlite+pysqlite:///<temp>/migration-check.db python -m alembic downgrade -1
+退出码: 0
+
+INFO  [alembic.runtime.migration] Context impl SQLiteImpl.
+INFO  [alembic.runtime.migration] Will assume non-transactional DDL.
+INFO  [alembic.runtime.migration] Running downgrade 0002_entry_date -> 0001_init, 新增审批日字段：intel_alerts.entry_date 与 intel_alert_items.approved_date。
